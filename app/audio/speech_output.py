@@ -50,13 +50,31 @@ def normalize_for_speech(text: str) -> str:
 
 
 def split_speech_sentences(text: str) -> List[str]:
-    """Split normalized speech cleanly on real sentence boundaries for streaming continuity."""
+    """Split normalized speech cleanly on sentence boundaries and long clauses for fast first-audio."""
     norm = normalize_for_speech(text)
     if not norm:
         return []
-    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(norm) if p.strip()]
-    if not parts:
-        return [norm]
+    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(norm) if p.strip()]
+    parts: List[str] = []
+    for rp in raw_parts or [norm]:
+        if len(rp) > 75 and (", " in rp or "; " in rp):
+            clauses = re.split(r"(?<=[,;])\s+", rp)
+            buf = ""
+            for cl in clauses:
+                cl = cl.strip()
+                if not cl:
+                    continue
+                if buf and len(buf) + 1 + len(cl) < 48:
+                    buf = f"{buf} {cl}"
+                elif buf and len(buf) >= 24:
+                    parts.append(buf)
+                    buf = cl
+                else:
+                    buf = f"{buf} {cl}".strip() if buf else cl
+            if buf:
+                parts.append(buf)
+        else:
+            parts.append(rp)
     merged: List[str] = []
     for part in parts:
         if merged and len(merged[-1]) < 42 and (len(merged[-1]) + len(part) + 1) <= 180:
@@ -407,7 +425,8 @@ class _KokoroBackend:
                     str(self._script),
                     "--model", str(self._model),
                     "--voices", str(self._voices),
-                    "--threads", "2",
+                    "--threads", "4",
+                    "--warmup",
                 ],
                 cwd=str(self._py.parent),
                 stdin=subprocess.PIPE,
@@ -736,6 +755,21 @@ class SpeechOutputManager(QObject):
         self._active_engine_kind = "kokoro"
         self._last_used_mono = time.monotonic()
         return True, ""
+
+    def preload_selected_async(self) -> None:
+        """Warm the active local TTS engine in the background so first speech responds quickly."""
+        cand = self.selected_voice
+        if cand is None:
+            return
+
+        def _warm() -> None:
+            try:
+                with self._lock:
+                    self._ensure_backend(cand)
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, daemon=True, name="noryx-tts-warmup").start()
 
     def _synthesize_sentence(self, cand: VoiceCandidate, sentence: str, speed: float) -> tuple[np.ndarray, int, float, float]:
         cache_key = (cand.key, round(speed, 2), sentence)
