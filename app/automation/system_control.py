@@ -374,3 +374,218 @@ def read_clipboard_text(max_chars: int = 2400) -> str:
     except Exception:
         pass
     return ""
+
+
+def _resolve_external_target_window(win_ctrl: WindowController):
+    fg = win_ctrl.get_foreground_info(include_own=False)
+    if fg is not None:
+        return fg
+    target = win_ctrl.resolve_target_window(prefer_previous=True)
+    if target is not None:
+        return target
+    wins = win_ctrl.enumerate_windows(exclude_own=True, timeout_s=1.2)
+    preferred = ("chrome.exe", "msedge.exe", "firefox.exe", "code.exe", "notepad.exe", "winword.exe", "acrobat.exe")
+    for pname in preferred:
+        hit = next((w for w in wins if w.process_name.lower() == pname), None)
+        if hit is not None:
+            return hit
+    return wins[0] if wins else None
+
+
+def scroll_active_window(direction: str, win_ctrl: WindowController, *, amount: str = "normal") -> SystemActionResult:
+    """Scroll the active external Windows/browser window via UIA ScrollPattern or Win32 fallback."""
+    t0 = time.perf_counter()
+    target = _resolve_external_target_window(win_ctrl)
+    if target is None:
+        return SystemActionResult(False, "SCROLL_PAGE", "There isn't an active window open to scroll.", "No target HWND")
+
+    dir_low = (direction or "down").strip().lower()
+    step_pct = 42.0 if amount == "more" else 24.0
+    used_method = "win32"
+
+    try:
+        from pywinauto import Desktop  # noqa: PLC0415
+
+        uia_win = Desktop(backend="uia").window(handle=target.hwnd)
+        docs = uia_win.descendants(control_type="Document")
+        if not docs:
+            time.sleep(0.25)
+            docs = uia_win.descendants(control_type="Document")
+        if docs:
+            sp = docs[0].iface_scroll
+            if sp is not None and bool(sp.CurrentVerticallyScrollable):
+                cur_pct = float(sp.CurrentVerticalScrollPercent or 0.0)
+                if cur_pct < 0.0:
+                    cur_pct = 0.0
+                view_sz = float(sp.CurrentVerticalViewSize or 20.0)
+                delta = max(step_pct, view_sz * (0.85 if amount == "more" else 0.55))
+                if dir_low == "up":
+                    nxt = max(0.0, cur_pct - delta)
+                elif dir_low == "top":
+                    nxt = 0.0
+                elif dir_low == "bottom":
+                    nxt = 100.0
+                else:
+                    nxt = min(100.0, cur_pct + delta)
+                sp.SetScrollPercent(-1.0, nxt)
+                used_method = "uia_scroll_pattern"
+                return SystemActionResult(
+                    True,
+                    "SCROLL_PAGE",
+                    f"Scrolled {dir_low}.",
+                    f"HWND={target.hwnd} ({target.process_name}) -> {used_method} {cur_pct:.1f}%->{nxt:.1f}%",
+                    round((time.perf_counter() - t0) * 1000.0, 1),
+                )
+    except Exception:
+        pass
+
+    # Fallback: post PageDown / PageUp / Home / End to child render controls & window
+    win_ctrl.focus_window(target, backend="win32", timeout_s=1.0)
+    u32 = ctypes.windll.user32
+    vk = 0x22  # VK_NEXT
+    if dir_low == "up":
+        vk = 0x21  # VK_PRIOR
+    elif dir_low == "top":
+        vk = 0x24  # VK_HOME
+    elif dir_low == "bottom":
+        vk = 0x23  # VK_END
+
+    children: list[int] = []
+    cb = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(lambda h, _: (children.append(int(h)) is None))
+    u32.EnumChildWindows(target.hwnd, cb, 0)
+    repeats = 2 if (amount == "more" and dir_low in {"up", "down"}) else 1
+    for _ in range(repeats):
+        for ch in [target.hwnd, *children[:4]]:
+            u32.PostMessageW(ch, 0x0100, vk, 0)
+            u32.PostMessageW(ch, 0x0101, vk, 0)
+        time.sleep(0.04)
+
+    return SystemActionResult(
+        True,
+        "SCROLL_PAGE",
+        f"Scrolled {dir_low}.",
+        f"HWND={target.hwnd} ({target.process_name}) -> {used_method} vk=0x{vk:02X}",
+        round((time.perf_counter() - t0) * 1000.0, 1),
+    )
+
+
+def find_in_active_window(query: str, win_ctrl: WindowController) -> SystemActionResult:
+    """Open local in-page Find (Ctrl+F) inside the active desktop/browser window and search locally."""
+    t0 = time.perf_counter()
+    clean_q = (query or "").strip()[:120]
+    if not clean_q:
+        return SystemActionResult(False, "FIND_IN_PAGE", "What would you like me to search for on this page?", "Empty query")
+
+    target = _resolve_external_target_window(win_ctrl)
+    if target is None:
+        return SystemActionResult(False, "FIND_IN_PAGE", "There isn't an active window open to search inside.", "No target HWND")
+
+    res = win_ctrl.focus_window(target, backend="win32", timeout_s=1.2)
+    if not res.ok:
+        return SystemActionResult(False, "FIND_IN_PAGE", res.message, res.message)
+
+    u32 = ctypes.windll.user32
+    time.sleep(0.08)
+    # Press Ctrl+F locally in active window
+    u32.keybd_event(0x11, 0, 0, 0)  # VK_CONTROL
+    u32.keybd_event(0x46, 0, 0, 0)  # 'F'
+    u32.keybd_event(0x46, 0, _KEYEVENTF_KEYUP, 0)
+    u32.keybd_event(0x11, 0, _KEYEVENTF_KEYUP, 0)
+    time.sleep(0.10)
+
+    # Clear prior find input via Ctrl+A then send Unicode characters safely via SendInput
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_uint16),
+            ("wScan", ctypes.c_uint16),
+            ("dwFlags", ctypes.c_uint32),
+            ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        class _U(ctypes.Union):
+            _fields_ = [("ki", _KEYBDINPUT), ("_pad", ctypes.c_ubyte * 32)]
+
+        _fields_ = [("type", ctypes.c_uint32), ("u", _U)]
+
+    inputs: list[_INPUT] = []
+    for ch in clean_q:
+        code = ord(ch)
+        for flags in (0x0004, 0x0006):  # KEYEVENTF_UNICODE | (KEYUP)
+            inp = _INPUT()
+            inp.type = 1
+            inp.u.ki = _KEYBDINPUT(0, code, flags, 0, 0)
+            inputs.append(inp)
+    if inputs:
+        arr = (_INPUT * len(inputs))(*inputs)
+        u32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+    time.sleep(0.04)
+    u32.keybd_event(0x0D, 0, 0, 0)  # VK_RETURN
+    u32.keybd_event(0x0D, 0, _KEYEVENTF_KEYUP, 0)
+
+    return SystemActionResult(
+        True,
+        "FIND_IN_PAGE",
+        f"Searching this page for {clean_q}.",
+        f"Ctrl+F in HWND={target.hwnd} ({target.title[:48]}) query={clean_q!r}",
+        round((time.perf_counter() - t0) * 1000.0, 1),
+    )
+
+
+def extract_active_window_text(win_ctrl: WindowController, max_chars: int = 2200) -> tuple[str, str]:
+    """Read visible page or document text locally via Windows UI Automation (zero network access)."""
+    target = _resolve_external_target_window(win_ctrl)
+    if target is None:
+        return "", ""
+
+    collected: list[str] = []
+    seen: set[str] = set()
+    try:
+        from pywinauto import Desktop  # noqa: PLC0415
+
+        uia_win = Desktop(backend="uia").window(handle=target.hwnd)
+        docs = uia_win.descendants(control_type="Document")
+        if not docs:
+            time.sleep(0.25)
+            docs = uia_win.descendants(control_type="Document")
+
+        roots = docs if docs else [uia_win]
+        total_len = 0
+        for root in roots[:2]:
+            for node in root.descendants():
+                try:
+                    ctype = str(node.element_info.control_type or "")
+                    if ctype in {"Button", "MenuItem", "TabItem", "ToolBar", "ScrollBar"}:
+                        continue
+                    txt = str(node.window_text() or "").strip()
+                    if not txt and ctype == "Edit":
+                        try:
+                            vp = node.iface_value
+                            if vp is not None:
+                                txt = str(vp.CurrentValue or "").strip()
+                        except Exception:
+                            pass
+                    if not txt or len(txt) < 3:
+                        continue
+                    norm_line = " ".join(txt.split())
+                    if norm_line in seen or norm_line.startswith(("http://", "https://")):
+                        continue
+                    seen.add(norm_line)
+                    collected.append(norm_line)
+                    total_len += len(norm_line) + 1
+                    if total_len >= max_chars or len(collected) >= 40:
+                        break
+                except Exception:
+                    continue
+            if total_len >= max_chars or len(collected) >= 40:
+                break
+    except Exception:
+        pass
+
+    joined = "\n".join(collected)[:max_chars].strip()
+    if len(joined) < 30:
+        clip = read_clipboard_text(max_chars=max_chars)
+        if len(clip) > len(joined):
+            return clip, target.title
+    return joined, target.title
