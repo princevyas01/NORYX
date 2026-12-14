@@ -73,8 +73,8 @@ class AnimationController:
             self._current.tts_amplitude,
         )
 
-        # Smooth exponential transition so states morph rather than snap
-        blend = min(1.0, dt * 6.5)
+        # Smooth exponential transition so states morph fluidly without lag
+        blend = min(1.0, dt * 10.0)
         c = self._current
         c.core_glow += (target.core_glow - c.core_glow) * blend
         c.shell_brightness += (target.shell_brightness - c.shell_brightness) * blend
@@ -91,9 +91,9 @@ class AnimationController:
         c.muted_dim += (target.muted_dim - c.muted_dim) * blend
         c.ring_alignment += (target.ring_alignment - c.ring_alignment) * blend
 
-        c.breath_phase = (self._time * 1.15) % (2.0 * math.pi)
-        c.scan_phase = (self._time * 1.65) % 2.0
-        c.pulse_phase = (self._time * 1.9) % 1.0
+        c.breath_phase = (self._time * 1.45) % (2.0 * math.pi)
+        c.scan_phase = (self._time * 1.95) % 2.0
+        c.pulse_phase = (self._time * 2.35) % 1.0
         return replace(c)
 
     @staticmethod
@@ -105,30 +105,30 @@ class AnimationController:
     ) -> HoloVisualParams:
         if state == AssistantState.IDLE:
             return HoloVisualParams(
-                core_glow=0.86,
-                shell_brightness=0.84,
-                rotation_speed=0.075,
-                orbital_speed_mult=1.0,
-                filament_energy=0.62,
+                core_glow=0.88,
+                shell_brightness=0.86,
+                rotation_speed=0.095,
+                orbital_speed_mult=1.18,
+                filament_energy=0.68,
             )
         if state in {AssistantState.LISTENING, AssistantState.CAPTURING_COMMAND}:
             return HoloVisualParams(
-                core_glow=0.95 + 0.42 * audio_energy,
-                shell_brightness=0.90 + 0.16 * audio_energy,
-                rotation_speed=0.11 + 0.08 * audio_energy,
-                orbital_speed_mult=1.2 + 0.7 * audio_energy,
-                filament_energy=0.78 + 0.35 * audio_energy,
-                radial_wave=0.22 + 0.78 * audio_energy,
+                core_glow=0.98 + 0.48 * audio_energy,
+                shell_brightness=0.92 + 0.22 * audio_energy,
+                rotation_speed=0.14 + 0.12 * audio_energy,
+                orbital_speed_mult=1.45 + 0.95 * audio_energy,
+                filament_energy=0.84 + 0.44 * audio_energy,
+                radial_wave=0.28 + 0.85 * audio_energy,
             )
         if state == AssistantState.WAKE_DETECTED:
             return HoloVisualParams(
-                core_glow=1.35,
-                shell_brightness=1.10,
-                rotation_speed=0.18,
-                orbital_speed_mult=2.2,
-                filament_energy=1.15,
-                scan_intensity=0.85,
-                ring_alignment=0.85,
+                core_glow=1.42,
+                shell_brightness=1.16,
+                rotation_speed=0.24,
+                orbital_speed_mult=2.55,
+                filament_energy=1.22,
+                scan_intensity=0.95,
+                ring_alignment=0.92,
             )
         if state == AssistantState.VERIFYING_OWNER:
             return HoloVisualParams(
@@ -206,12 +206,12 @@ class AnimationController:
             )
         if state == AssistantState.SPEAKING:
             return HoloVisualParams(
-                core_glow=0.94 + 0.56 * tts_amp,
-                shell_brightness=0.88 + 0.25 * tts_amp,
-                rotation_speed=0.10 + 0.06 * tts_amp,
-                orbital_speed_mult=1.15 + 0.55 * tts_amp,
-                filament_energy=0.72 + 0.55 * tts_amp,
-                outward_pulse=0.20 + 0.70 * tts_amp,
+                core_glow=0.96 + 0.62 * tts_amp,
+                shell_brightness=0.90 + 0.30 * tts_amp,
+                rotation_speed=0.12 + 0.09 * tts_amp,
+                orbital_speed_mult=1.35 + 0.80 * tts_amp,
+                filament_energy=0.76 + 0.62 * tts_amp,
+                outward_pulse=0.25 + 0.78 * tts_amp,
             )
         if state == AssistantState.PAUSED:
             return HoloVisualParams(
