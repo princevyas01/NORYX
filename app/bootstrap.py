@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QUrl
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QColor, QFont, QIcon, QSurfaceFormat
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
@@ -18,15 +19,19 @@ from app.audio.capture import SharedAudioCapture
 from app.audio.device_manager import AudioDeviceManager
 from app.audio.hotkey import GlobalHotkeyManager
 from app.audio.speaker_verification import SpeakerConfig, SpeakerVerifier
+from app.audio.speech_output import SpeechOutputManager
 from app.audio.speech_recognition import AsrConfig, SpeechRecognizer
 from app.audio.vad import SileroVadEngine
 from app.audio.wake_word import WakeWordConfig, WakeWordDetector
+from app.automation.action_controller import ActionController
 from app.core.configuration import ConfigManager
+from app.core.paths import get_local_data_dir, get_project_root, get_resource_root
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine
 from app.core.task_manager import TaskManager
 from app.diagnostics.logging import DiagnosticLogger
 from app.diagnostics.metrics import MetricsCollector
+from app.llm.qwen_engine import QwenConfig, QwenEngine
 from app.ui.app_controller import NoryxController
 from app.ui.holo_entity import HoloEntityItem
 from app.ui.tray import TrayController
@@ -46,6 +51,9 @@ class NoryxRuntime:
     vad_engine: SileroVadEngine
     speaker_verifier: SpeakerVerifier
     speech_recognizer: SpeechRecognizer
+    qwen_engine: QwenEngine
+    speech_output: SpeechOutputManager
+    action_controller: ActionController
 
 
 def create_runtime(
@@ -57,12 +65,24 @@ def create_runtime(
     enable_wake: bool = True,
     enable_speaker: bool = True,
     enable_asr: bool = True,
+    enable_llm: bool = True,
+    enable_tts: bool = True,
 ) -> NoryxRuntime:
     """Create and wire the full NORYX PySide6 runtime."""
+    os.environ.setdefault("DO_NOT_TRACK", "1")
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
     os.environ.setdefault("QSG_RHI_BACKEND", os.environ.get("NORYX_RHI_BACKEND", "d3d11"))
     os.environ.setdefault("QSG_RENDER_LOOP", "basic")
 
-    project_root = Path(__file__).resolve().parents[1]
+    QQuickWindow.setDefaultAlphaBuffer(True)
+    surface_fmt = QSurfaceFormat()
+    surface_fmt.setAlphaBufferSize(8)
+    QSurfaceFormat.setDefaultFormat(surface_fmt)
+
+    project_root = get_project_root()
+    resource_root = get_resource_root()
     config = ConfigManager(project_root)
     perf_cfg = config.defaults.get("performance", {})
     audio_cfg = config.defaults.get("audio", {})
@@ -79,8 +99,8 @@ def create_runtime(
     else:
         app = existing_app
 
-    icon_ico = project_root / "assets" / "icons" / "noryx.ico"
-    icon_png = project_root / "assets" / "icons" / "noryx_tray.png"
+    icon_ico = resource_root / "assets" / "icons" / "noryx.ico"
+    icon_png = resource_root / "assets" / "icons" / "noryx_tray.png"
     if icon_ico.is_file():
         app.setWindowIcon(QIcon(str(icon_ico)))
 
@@ -90,7 +110,8 @@ def create_runtime(
     event_bus = EventBus()
     task_manager = TaskManager()
     metrics = MetricsCollector(safety_reserve_mb=reserve_mb)
-    logger = DiagnosticLogger(log_dir=project_root / "logs")
+    log_dir = (get_local_data_dir(project_root) / "logs") if getattr(sys, "frozen", False) else (project_root / "logs")
+    logger = DiagnosticLogger(log_dir=log_dir)
 
     device_manager = AudioDeviceManager()
     ring_buffer = BoundedRingBuffer(
@@ -142,8 +163,27 @@ def create_runtime(
             model_dir=project_root / str(asr_cfg.get("model_dir", "models/asr/sherpa-onnx-whisper-base.en")),
             num_threads=int(asr_cfg.get("num_threads", 2)),
             sample_rate=int(audio_cfg.get("sample_rate_hz", 16000)),
+            idle_unload_seconds=int(perf_cfg.get("asr_idle_unload_seconds", asr_cfg.get("idle_unload_seconds", 90))),
         )
     )
+    qwen_engine = QwenEngine(
+        QwenConfig(
+            server_exe=project_root / "models" / "llm" / "llama-cpp" / "llama-server.exe",
+            model_path=project_root / "models" / "llm" / "Qwen3-0.6B-Q4_0.gguf",
+            ctx_size=1024,
+            threads=4,
+            reasoning_budget=96,
+            idle_unload_seconds=int(perf_cfg.get("llm_idle_unload_seconds", 60)),
+            safety_reserve_mb=reserve_mb,
+        )
+    )
+    speech_output = SpeechOutputManager(
+        project_root=project_root,
+        settings_path=config.local_data_dir / "voice_settings.json",
+        safety_reserve_mb=reserve_mb,
+        idle_unload_seconds=int(perf_cfg.get("tts_idle_unload_seconds", 90)),
+    )
+    action_controller = ActionController(config=config)
 
     controller = NoryxController(
         config=config,
@@ -158,13 +198,16 @@ def create_runtime(
         vad_engine=vad_engine,
         speaker_verifier=speaker_verifier if enable_speaker else None,
         speech_recognizer=speech_recognizer if enable_asr else None,
+        qwen_engine=qwen_engine if enable_llm else None,
+        speech_output=speech_output if enable_tts else None,
+        action_controller=action_controller,
     )
 
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("noryx", controller)
-    engine.addImportPath(str(project_root / "app" / "ui"))
+    engine.addImportPath(str(resource_root / "app" / "ui"))
 
-    main_qml = project_root / "app" / "ui" / "main.qml"
+    main_qml = resource_root / "app" / "ui" / "main.qml"
     engine.load(QUrl.fromLocalFile(str(main_qml)))
     if not engine.rootObjects():
         raise RuntimeError(f"Failed to load QML root from {main_qml}")
@@ -179,8 +222,11 @@ def create_runtime(
 
     controller.attach_holo_item(holo_item)
 
+    if isinstance(hud_win, QQuickWindow):
+        hud_win.setColor(QColor(0, 0, 0, 0))
     control_win.show()
     hud_win.setVisible(controller.hudVisible)
+    action_controller.window_controller.set_own_hwnds([int(control_win.winId()), int(hud_win.winId())])
     controller.hudVisibilityChanged.connect(
         lambda: hud_win.setVisible(controller.hudVisible)
     )
@@ -234,4 +280,7 @@ def create_runtime(
         vad_engine=vad_engine,
         speaker_verifier=speaker_verifier,
         speech_recognizer=speech_recognizer,
+        qwen_engine=qwen_engine,
+        speech_output=speech_output,
+        action_controller=action_controller,
     )
