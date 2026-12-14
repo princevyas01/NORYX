@@ -37,9 +37,15 @@ Window {
             MouseArea {
                 id: dragArea
                 anchors.fill: parent
-                acceptedButtons: Qt.LeftButton
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
-                onPressed: hudWindow.startSystemMove()
+                onPressed: (mouse) => {
+                    if (mouse.button === Qt.RightButton) {
+                        noryx.speakCommandNow()
+                    } else {
+                        hudWindow.startSystemMove()
+                    }
+                }
             }
         }
 
@@ -91,6 +97,15 @@ Window {
                     font.family: "Consolas"
                     font.pixelSize: 10
                     font.weight: Font.Bold
+                }
+
+                NoryxButton {
+                    text: "Speak"
+                    primary: true
+                    implicitWidth: 48
+                    implicitHeight: 20
+                    enabledButton: !noryx.micMuted && noryx.micCapturing
+                    onClicked: noryx.speakCommandNow()
                 }
 
                 NoryxButton {
