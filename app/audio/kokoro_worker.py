@@ -17,7 +17,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--voices", required=True)
-    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--warmup", action="store_true")
     args = parser.parse_args()
 
     ort.set_default_logger_severity(3)
@@ -29,6 +30,11 @@ def main() -> int:
     t0 = time.perf_counter()
     session = ort.InferenceSession(args.model, sess_options=opts, providers=["CPUExecutionProvider"])
     kokoro = Kokoro.from_session(session, args.voices)
+    if args.warmup:
+        try:
+            kokoro.create("Ok.", voice="am_fenrir", speed=1.0, lang="en-us", trim=True)
+        except Exception:
+            pass
     load_ms = (time.perf_counter() - t0) * 1000.0
     sys.stdout.write(json.dumps({"event": "ready", "load_ms": round(load_ms, 1)}) + "\n")
     sys.stdout.flush()
