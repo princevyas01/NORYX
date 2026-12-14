@@ -5,26 +5,38 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+import re
 import threading
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+import psutil
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication
 
 from app.audio.capture import SharedAudioCapture
 from app.audio.device_manager import AudioDeviceInfo, AudioDeviceManager, read_windows_mic_privacy_status
 from app.audio.hotkey import GlobalHotkeyManager
 from app.audio.speaker_verification import ENROLLMENT_PROMPTS, SpeakerVerifier, VerificationResult
+from app.audio.speech_output import SpeechOutputManager
 from app.audio.speech_recognition import SpeechRecognizer, TranscriptResult
+from app.audio.tts_audition import AuditionPlayer
 from app.audio.vad import CapturedUtterance, CommandCaptureSession, SileroVadEngine
 from app.audio.wake_word import WakeWordDetector, _set_below_normal_priority
-from app.core.configuration import ConfigManager
+from app.automation.action_controller import ActionController, ActionExecutionOutcome
+from app.automation.app_launcher import DiscoveredApp, discover_installed_windows_apps
+from app.automation.local_ai_adapter import probe_destination_offline_safety
+from app.core.command_router import CommandRouteResult, route_deterministic_command
+from app.core.configuration import ConfigManager, LocalAiDestination
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine, SubActivity
-from app.core.task_manager import TaskManager
+from app.core.task_manager import TaskManager, TaskStatus
 from app.diagnostics.health import collect_runtime_health
 from app.diagnostics.logging import DiagnosticLogger
 from app.diagnostics.metrics import MetricsCollector
+from app.llm.qwen_engine import QwenEngine
+from app.security.firewall_audit import FirewallAuditStatus, audit_windows_firewall_isolation
+from app.security.policy_engine import PermissionRequest
 from app.ui.holo_entity import HoloEntityItem
 
 
@@ -41,10 +53,22 @@ class NoryxController(QObject):
     wakeInfoChanged = Signal()
     speakerInfoChanged = Signal()
     asrInfoChanged = Signal()
+    auditionChanged = Signal()
+    voiceSettingsChanged = Signal()
+    speechPlaybackChanged = Signal()
+    responseChanged = Signal()
+    tasksChanged = Signal()
+    searchRootsChanged = Signal()
+    discoveredAppsChanged = Signal()
+    localAiChanged = Signal()
+    securityAuditChanged = Signal()
     _commandCapturedSignal = Signal(object)
     _enrollmentSampleSignal = Signal(object)
     _verifyOnlyDoneSignal = Signal(object)
     _pipelineStageSignal = Signal(object, object)
+    _requestDoneSignal = Signal(object)
+    _probeDoneSignal = Signal(object)
+    _firewallAuditSignal = Signal(object)
     controlCenterRequested = Signal()
     shutdownRequested = Signal()
 
@@ -62,6 +86,10 @@ class NoryxController(QObject):
         vad_engine: Optional[SileroVadEngine] = None,
         speaker_verifier: Optional[SpeakerVerifier] = None,
         speech_recognizer: Optional[SpeechRecognizer] = None,
+        audition_player: Optional[AuditionPlayer] = None,
+        qwen_engine: Optional[QwenEngine] = None,
+        speech_output: Optional[SpeechOutputManager] = None,
+        action_controller: Optional[ActionController] = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -137,6 +165,57 @@ class NoryxController(QObject):
         self._asr_latency_ms = 0.0
         self._vad_capture_ms = 0.0
 
+        # Local voice audition player (Phase 7 benchmark review — no cloud calls)
+        self._audition_dir = self._config.project_root / "data" / "voice_audition"
+        self._audition = audition_player or AuditionPlayer(self._audition_dir, parent=self)
+        self._audition_status_text = "Ready — select a candidate voice and sentence below"
+        self._audition_error_text = ""
+        self._audition.catalogChanged.connect(self.auditionChanged)
+        self._audition.playbackChanged.connect(self._on_audition_playback_changed)
+        self._audition.amplitudeChanged.connect(self._on_audition_amplitude)
+        self._audition.playbackError.connect(self._on_audition_error)
+        self._audition.auditionFinished.connect(self._on_audition_finished)
+
+        # Phase 6 Local Qwen3-0.6B + Phase 7 Persistent User-Selectable TTS + Phase 8 Windows Automation
+        self._qwen = qwen_engine
+        self._tts = speech_output
+        self._actions = action_controller or ActionController(self._config)
+        self._discovered_apps: List[Dict[str, str]] = []
+        self._email_draft_text = ""
+        self._llm_worker_thread: Optional[threading.Thread] = None
+        self._last_answer_text = ""
+        self._last_route_label = "Ready"
+        self._llm_status_text = self._qwen.status_text if self._qwen is not None else "Unloaded"
+        self._tts_status_text = "Ready"
+        self._action_status_text = f"{sum(1 for a in self._config.applications if a.available)} apps + UIA/Files active"
+        self._error_reset_timer = QTimer(self)
+        self._error_reset_timer.setSingleShot(True)
+        self._error_reset_timer.timeout.connect(self._settle_from_error_or_completion)
+        self._requestDoneSignal.connect(self._on_request_finished)
+        self._probeDoneSignal.connect(self._on_probe_finished)
+        self._firewallAuditSignal.connect(self._on_firewall_audit_done)
+        self._shutting_down = False
+        self._firewall_status = FirewallAuditStatus(
+            design_local_only=True,
+            enforced_and_verified=False,
+            rule_count=0,
+            status_label="Not enforced (design-only local policy)",
+            detail="Application-layer loopback policy active; OS firewall lockdown is optional (scripts/enable_network_lockdown.ps1).",
+            is_python_runtime=True,
+        )
+        self._tasks.taskUpdated.connect(self._on_task_updated)
+        self._tasks.taskFinished.connect(self._on_task_finished)
+
+        if self._qwen is not None:
+            self._qwen.statusChanged.connect(self._on_qwen_status_changed)
+        if self._tts is not None:
+            self._tts.voicesChanged.connect(self.voiceSettingsChanged)
+            self._tts.settingsChanged.connect(self.voiceSettingsChanged)
+            self._tts.speechStateChanged.connect(self._on_live_tts_state_changed)
+            self._tts.amplitudeChanged.connect(self._on_audition_amplitude)
+            self._tts.speechError.connect(self._on_live_tts_error)
+            self._tts.metricsMeasured.connect(self._on_tts_metrics)
+
         self._snapshot = self._metrics.snapshot()
         self._sm.stateChanged.connect(self._on_state_changed)
         self._commandCapturedSignal.connect(self._on_command_captured)
@@ -165,12 +244,14 @@ class NoryxController(QObject):
             self._asr.asrStatusChanged.connect(self._on_asr_status_changed)
             self._asr.asrError.connect(self._on_asr_error)
 
+        self._idle_sweep_ticks = 0
         self._metrics_timer = QTimer(self)
         self._metrics_timer.setInterval(1000)
         self._metrics_timer.timeout.connect(self._refresh_metrics)
         self._metrics_timer.start()
 
         self._log("INFO", "Shell", "NORYX initialized (Phases 3-5 wake, speaker verification, and ASR ready)")
+        QTimer.singleShot(3500, self.refreshFirewallAudit)
 
     def attach_holo_item(self, item: HoloEntityItem | None) -> None:
         self._holo_item = item
@@ -486,17 +567,20 @@ class NoryxController(QObject):
 
         display_cmd = ares.command_text or "(Wake phrase only — repeat with command)"
         self._last_transcript = display_cmd
-        self._log("INFO", "ASR", f"Transcript ({ares.latency_ms:.1f} ms): '{display_cmd}'")
+        self._log("INFO", "ASR", f"Recognised speech command ({ares.latency_ms:.1f} ms, {len(display_cmd.split())} words)")
         self.asrInfoChanged.emit()
         self.metricsChanged.emit()
-        self._asr_hold_timer.start(950)
+        if ares.command_text:
+            self._execute_user_request(ares.command_text, from_voice=True)
+        else:
+            self._asr_hold_timer.start(800)
 
     @Slot()
     def _complete_asr_hold(self) -> None:
         if self._sm.is_preview_active:
             return
         if self._sm.current_state == AssistantState.RECOGNISING_SPEECH:
-            self._sm.transition(AssistantState.IDLE, f"Ready — Last transcript: {self._last_transcript}")
+            self._sm.transition(AssistantState.IDLE, "Ready")
 
     @Slot()
     def _complete_wake_hold(self) -> None:
@@ -534,10 +618,27 @@ class NoryxController(QObject):
 
     @Slot()
     def _refresh_metrics(self) -> None:
+        self._actions.window_controller.record_foreground_window()
         self._snapshot = self._metrics.snapshot()
         self._windows_mic_privacy = read_windows_mic_privacy_status()
+        self._idle_sweep_ticks += 1
+        if self._idle_sweep_ticks >= 15:
+            self._idle_sweep_ticks = 0
+            self._sweep_idle_models()
         self._bus.metricsUpdated.emit()
         self.metricsChanged.emit()
+
+    def _sweep_idle_models(self) -> None:
+        """Reclaim idle ASR/TTS memory cleanly in standby without touching active operations."""
+        cur = self._sm.current_state
+        if cur not in {AssistantState.IDLE, AssistantState.MICROPHONE_OFF, AssistantState.PAUSED}:
+            return
+        avail = float(self._snapshot.system_available_ram_mb)
+        reserve = int(self._config.defaults.get("performance", {}).get("os_safety_reserve_mb", 3072))
+        if self._asr is not None and self._asr.maybe_unload_if_idle(avail, reserve_mb=reserve):
+            self._log("INFO", "Memory", "Unloaded idle Whisper base.en ASR model (~183 MB reclaimed)")
+        if self._tts is not None and self._tts.maybe_unload_if_idle(avail):
+            self._log("INFO", "Memory", "Stopped idle TTS backend while preserving short ack cache")
 
     # --- State & Status Properties ---
     @Property(str, notify=stateInfoChanged)
@@ -572,16 +673,22 @@ class NoryxController(QObject):
     def activeListeningMode(self) -> bool:
         return self._sm.current_state == AssistantState.LISTENING and not self._sm.is_preview_active
 
-    @Property(str, notify=stateInfoChanged)
+    @Property(str, notify=tasksChanged)
     def activeTaskText(self) -> str:
         task = self._tasks.current_task
         if task is None:
-            return "None (Standby — task execution unlocks in Phase 8)"
-        return f"[{task.status.value}] {task.action_name}: {task.summary}"
+            return "Idle (Ready for Phase 8 Windows & local file commands)"
+        lat_txt = f" ({task.latency_ms:.0f} ms)" if task.latency_ms > 0 else ""
+        return f"[{task.status.value}] {task.action_name}: {task.summary}{lat_txt}"
+
+    @Property(bool, notify=tasksChanged)
+    def activeTaskCancelable(self) -> bool:
+        task = self._tasks.current_task
+        return bool(task is not None and task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_USER})
 
     @Property(str, constant=True)
     def phaseBanner(self) -> str:
-        return "Phases 4-5 Active: WeSpeaker DPAPI Owner Verification + Silero VAD + Whisper base.en INT8 ASR (Local-Only)"
+        return "Local Operator Active: Voice + Qwen3-0.6B + Male TTS + Windows Control + Loopback AI Upload"
 
     # --- Speaker Verification & Enrollment Properties (Phase 4) ---
     @Property(bool, notify=speakerInfoChanged)
@@ -1044,7 +1151,10 @@ class NoryxController(QObject):
     @Slot()
     def refreshApplications(self) -> None:
         self._config.reload()
+        self._action_status_text = f"{sum(1 for a in self._config.applications if a.available)} apps + UIA/Files active"
         self.applicationsChanged.emit()
+        self.searchRootsChanged.emit()
+        self.hudVisibilityChanged.emit()
         found = sum(1 for app in self._config.applications if app.available)
         self._log("INFO", "Apps", f"Scanned local registry: {found}/{len(self._config.applications)} applications found")
 
@@ -1055,10 +1165,18 @@ class NoryxController(QObject):
         self.shutdownRequested.emit()
 
     def shutdown(self) -> None:
+        self._shutting_down = True
         self._metrics_timer.stop()
         self._wake_hold_timer.stop()
         self._asr_hold_timer.stop()
+        self._error_reset_timer.stop()
+        self._tasks.shutdown()
         self._cancel_active_capture()
+        self._audition.stop()
+        if self._tts is not None:
+            self._tts.shutdown()
+        if self._qwen is not None:
+            self._qwen.unload()
         self._metrics.set_hud_rendering_active(False)
         if self._capture is not None:
             self._capture.set_pcm_sink(None)
@@ -1128,6 +1246,21 @@ class NoryxController(QObject):
         spk_ready = self._owner_enrolled and (self._verifier is not None)
         spk_detail = self._owner_profile_detail
         asr_loaded = self._asr is not None and self._asr.is_loaded
+        llm_loaded = self._qwen is not None and self._qwen.is_loaded
+        llm_detail = self._qwen.status_text if self._qwen is not None else "Unloaded"
+        tts_loaded = self._tts is not None and self._tts.backend_memory_mb > 0.0
+        tts_detail = (
+            f"{self._tts.selected_voice.display_name} ({self._tts.loaded_engine_label})"
+            if (self._tts is not None and self._tts.selected_voice is not None)
+            else "No voices found"
+        )
+        dests = self._config.registered_ai_destinations
+        enabled_dests = sum(1 for d in dests if d.enabled and d.offline_verified)
+        local_ai_detail = (
+            f"{enabled_dests} enabled / {len(dests)} registered (loopback only)"
+            if dests
+            else "Ready (0 destinations registered — loopback only)"
+        )
         return [
             asdict(item)
             for item in collect_runtime_health(
@@ -1142,6 +1275,17 @@ class NoryxController(QObject):
                 speaker_detail=spk_detail,
                 asr_active=asr_loaded,
                 asr_detail=self._asr_status_text,
+                llm_active=llm_loaded,
+                llm_detail=llm_detail,
+                tts_active=tts_loaded or (self._tts is not None and len(self._tts.available_voices) > 0),
+                tts_detail=tts_detail,
+                tts_label="Local Male TTS (Pocket / Kokoro)",
+                app_control_active=True,
+                app_control_detail=self._action_status_text,
+                local_ai_active=True,
+                local_ai_detail=local_ai_detail,
+                firewall_enforced=self._firewall_status.enforced_and_verified,
+                firewall_detail=self._firewall_status.detail or self._firewall_status.status_label,
             )
         ]
 
@@ -1181,10 +1325,1148 @@ class NoryxController(QObject):
             {"name": "Local Wake-Word Monitor ('Hey Noryx')", "phase": "Active (Phase 3)"},
             {"name": "Owner Voice Enrollment & DPAPI Verification", "phase": "Active (Phase 4)"},
             {"name": "Local Speech Recognition (Silero VAD + Whisper base.en INT8)", "phase": "Active (Phase 5)"},
-            {"name": "Launch Whitelisted Local Applications", "phase": "Phase 8"},
-            {"name": "Switch, Minimise, Maximise, Close Windows (UIA)", "phase": "Phase 8"},
-            {"name": "Search Permitted Local Folders", "phase": "Phase 8"},
-            {"name": "Open Validated Local Files & Folders", "phase": "Phase 8"},
-            {"name": "Upload File to Loopback AI App (On-Screen Confirm)", "phase": "Phase 9"},
-            {"name": "Local Email Draft Preparation (Clipboard Only)", "phase": "Phase 8"},
+            {"name": "Launch Whitelisted Local Applications", "phase": "Active (Phase 8)"},
+            {"name": "Switch, Minimise, Maximise, Close Windows (UIA)", "phase": "Active (Phase 8)"},
+            {"name": "Search Permitted Local Folders", "phase": "Active (Phase 8)"},
+            {"name": "Open Validated Local Files & Folders", "phase": "Active (Phase 8)"},
+            {"name": "Upload File to Loopback AI App (On-Screen Confirm)", "phase": "Active (Phase 9)"},
+            {"name": "Local Email Draft Preparation (Clipboard Only)", "phase": "Active (Phase 8)"},
         ]
+
+    # --- Phase 7 Neural TTS Benchmark & Audition Controls ---
+    def _enter_audition_speaking(self, reason: str) -> None:
+        if self._sm.is_preview_active:
+            self._sm.clear_preview()
+        cur = self._sm.current_state
+        if cur == AssistantState.LISTENING:
+            self._sm.transition(AssistantState.IDLE, reason)
+            cur = self._sm.current_state
+        if cur == AssistantState.IDLE:
+            self._sm.transition(AssistantState.SPEAKING, reason)
+
+    @Slot(str, str, str)
+    def playAuditionSample(self, engine_id: str, voice_id: str, sentence_id: str) -> None:
+        self._audition_error_text = ""
+        self._enter_audition_speaking(f"Auditioning {voice_id} ({engine_id}) — {sentence_id}")
+        if not self._audition.play_sample(engine_id, voice_id, sentence_id):
+            self._on_audition_finished()
+        self.auditionChanged.emit()
+
+    @Slot(str, str)
+    def playAuditionAll(self, engine_id: str, voice_id: str) -> None:
+        self._audition_error_text = ""
+        self._enter_audition_speaking(f"Auditioning {voice_id} ({engine_id}) — all 8 sentences")
+        if not self._audition.play_all_sentences(engine_id, voice_id):
+            self._on_audition_finished()
+        self.auditionChanged.emit()
+
+    @Slot()
+    def stopAudition(self) -> None:
+        self._audition.stop()
+        self._on_audition_finished()
+
+    @Slot()
+    def reloadAuditionCatalog(self) -> None:
+        self._audition.reload_catalog()
+
+    @Slot(float)
+    def setAuditionVolume(self, value: float) -> None:
+        self._audition.set_volume(float(value))
+        self.auditionChanged.emit()
+
+    @Slot(bool)
+    def setAuditionClarityEnabled(self, enabled: bool) -> None:
+        self._audition.set_clarity_enabled(bool(enabled))
+        mode = "Clarity EQ (-3dB <175Hz, +3.5dB 2.9kHz, -15.5dBFS, -1dBTP)" if enabled else "Raw Engine PCM (24->48kHz WASAPI)"
+        self._audition_status_text = f"Audio chain mode: {mode}"
+        self.auditionChanged.emit()
+
+    @Slot(bool, str)
+    def _on_audition_playback_changed(self, playing: bool, label: str) -> None:
+        self._audition_status_text = (
+            f"Playing: {label} (KWS suspended)"
+            if playing
+            else "Ready — select a candidate voice and sentence below"
+        )
+        self.auditionChanged.emit()
+
+    @Slot(float)
+    def _on_audition_amplitude(self, level: float) -> None:
+        if self._holo_item is not None and not self._sm.is_preview_active:
+            if (
+                self._sm.current_state == AssistantState.SPEAKING
+                or self._audition.is_playing
+                or (self._tts is not None and self._tts.is_speaking)
+            ):
+                self._holo_item.setTtsAmplitude(level)
+
+    @Slot(str)
+    def _on_audition_error(self, message: str) -> None:
+        self._audition_error_text = message
+        self._log("ERROR", "TTS Audition", message)
+        self.auditionChanged.emit()
+
+    @Slot()
+    def _on_audition_finished(self) -> None:
+        if self._holo_item is not None and not self._sm.is_preview_active:
+            self._holo_item.setTtsAmplitude(0.0)
+        if self._sm.current_state == AssistantState.SPEAKING and not self._sm.is_preview_active:
+            reason = (
+                "Wake standby active"
+                if (self._wake is not None and self._wake.is_loaded)
+                else "Audition complete"
+            )
+            self._sm.transition(AssistantState.IDLE, reason)
+        self.auditionChanged.emit()
+
+    @Property(bool, notify=auditionChanged)
+    def auditionAvailable(self) -> bool:
+        return len(self._audition.catalog.get("voices", [])) > 0
+
+    @Property(list, notify=auditionChanged)
+    def auditionVoices(self) -> List[Dict[str, Any]]:
+        return list(self._audition.catalog.get("voices", []))
+
+    @Property(list, notify=auditionChanged)
+    def auditionSentences(self) -> List[Dict[str, Any]]:
+        return list(self._audition.catalog.get("sentences", []))
+
+    @Property(bool, notify=auditionChanged)
+    def auditionPlaying(self) -> bool:
+        return self._audition.is_playing
+
+    @Property(str, notify=auditionChanged)
+    def auditionActiveLabel(self) -> str:
+        return self._audition.active_label
+
+    @Property(float, notify=auditionChanged)
+    def auditionVolume(self) -> float:
+        return self._audition.volume
+
+    @Property(bool, notify=auditionChanged)
+    def auditionClarityEnabled(self) -> bool:
+        return self._audition.clarity_enabled
+
+    @Property(str, notify=auditionChanged)
+    def auditionEndpointSummary(self) -> str:
+        return self._audition.endpoint_summary
+
+    @Property(str, notify=auditionChanged)
+    def auditionStatusText(self) -> str:
+        if self._audition_error_text:
+            return self._audition_error_text
+        return self._audition_status_text
+
+    # --- Phase 6 Local Qwen3-0.6B & Phase 7 Persistent Voice Selection + Speech Output ---
+    def _standby_state_target(self) -> tuple[AssistantState, str]:
+        if not self._mic_capturing:
+            return AssistantState.MICROPHONE_OFF, "Microphone muted"
+        reason = (
+            "Wake standby active"
+            if (self._wake is not None and self._wake.is_loaded)
+            else "Ready"
+        )
+        return AssistantState.IDLE, reason
+
+    def _transition_safe(self, target: AssistantState, reason: str, sub: SubActivity = SubActivity.NONE) -> None:
+        if self._sm.is_preview_active:
+            return
+        cur = self._sm.current_state
+        if cur == AssistantState.PAUSED:
+            return
+        if cur == AssistantState.MICROPHONE_OFF and target not in {
+            AssistantState.INTERPRETING_COMMAND,
+            AssistantState.EXECUTING,
+            AssistantState.WAITING_FOR_CONFIRMATION,
+            AssistantState.SPEAKING,
+            AssistantState.IDLE,
+            AssistantState.ERROR,
+        }:
+            return
+        if cur == target and self._sm.sub_activity == sub:
+            return
+        if cur == AssistantState.LISTENING and target != AssistantState.IDLE:
+            self._sm.transition(AssistantState.IDLE, reason)
+            cur = self._sm.current_state
+        if target in {AssistantState.EXECUTING, AssistantState.WAITING_FOR_CONFIRMATION} and cur in {
+            AssistantState.IDLE,
+            AssistantState.MICROPHONE_OFF,
+        }:
+            self._sm.transition(AssistantState.INTERPRETING_COMMAND, reason)
+        self._sm.transition(target, reason, sub_activity=sub)
+
+    @Slot()
+    def _settle_from_error_or_completion(self) -> None:
+        if self._sm.is_preview_active:
+            return
+        cur = self._sm.current_state
+        if cur in {AssistantState.ERROR, AssistantState.EXECUTING}:
+            tgt, rsn = self._standby_state_target()
+            self._sm.transition(tgt, rsn)
+
+    def _speak_or_finish(self, text: str, *, force: bool = False) -> None:
+        spoken = False
+        if self._tts is not None and text.strip():
+            if force or self._tts.auto_speak:
+                if self._qwen is not None and self._qwen.is_loaded and self._tts.backend_memory_mb <= 0.0:
+                    avail_mb = psutil.virtual_memory().available / (1024.0 * 1024.0)
+                    reserve_mb = int(self._config.defaults.get("performance", {}).get("os_safety_reserve_mb", 3072))
+                    sel = self._tts.selected_voice
+                    needed_headroom = 660 if (sel is not None and sel.engine_id == "kokoro") else 280
+                    if avail_mb < float(reserve_mb + needed_headroom):
+                        self._qwen.unload("Released to preserve 3 GB reserve for speech synthesis")
+                self._transition_safe(AssistantState.SPEAKING, "Speaking response")
+                spoken = self._tts.speak_text(text, force=force)
+                if not spoken:
+                    self._finish_after_speech_or_skip()
+            else:
+                self._finish_after_speech_or_skip()
+        else:
+            self._finish_after_speech_or_skip()
+
+    def _finish_after_speech_or_skip(self) -> None:
+        if self._actions.has_staged_upload:
+            self._transition_safe(AssistantState.WAITING_FOR_CONFIRMATION, "Review and confirm local upload on screen")
+        elif self._actions.has_pending_choices:
+            self._transition_safe(AssistantState.WAITING_FOR_CONFIRMATION, "Select file or folder option")
+        else:
+            tgt, rsn = self._standby_state_target()
+            self._transition_safe(tgt, rsn)
+
+    def _dispatch_phase8_route(self, route: CommandRouteResult, raw_utterance: str, *, origin: str) -> None:
+        self._error_reset_timer.stop()
+        decision = self._actions.policy.authorize(
+            PermissionRequest(
+                action=route.action,
+                target=route.target_id,
+                raw_utterance=raw_utterance,
+                origin=origin,
+            )
+        )
+        if not decision.allowed:
+            self._last_route_label = f"Blocked ({decision.category})"
+            self._last_answer_text = decision.reason
+            self.responseChanged.emit()
+            self._log("WARNING", "Security Policy", f"Blocked {decision.category} (utterance redacted, {len(raw_utterance)} chars)")
+            self._transition_safe(AssistantState.ERROR, decision.reason)
+            self._speak_or_finish(decision.reason)
+            return
+
+        if route.action in {"OPEN_LOCAL_AI", "STAGE_LOCAL_UPLOAD", "LOCAL_AI_UPLOAD", "CANCEL_UPLOAD", "SHOW_SELECTED_DOCUMENT"}:
+            sub = SubActivity.LOCAL_UPLOAD
+        elif route.action in {"FIND_FILES", "SHOW_RECENT_DOCUMENTS"}:
+            sub = SubActivity.FILE_SEARCH
+        else:
+            sub = SubActivity.NONE
+        dedup = f"{route.action}:{route.target_id or raw_utterance[:48]}"
+        summary = route.target_id or raw_utterance
+        self._transition_safe(AssistantState.EXECUTING, f"{route.action}: {summary}", sub=sub)
+        rec, rej = self._tasks.enqueue_task(
+            route.action,
+            summary,
+            lambda cancel_ev: self._actions.execute_route(route, raw_utterance, origin=origin, cancel_event=cancel_ev),
+            dedup_key=dedup,
+        )
+        if rec is None:
+            self._last_answer_text = rej
+            self.responseChanged.emit()
+            self._log("INFO", "Task", rej)
+            tgt, rsn = self._standby_state_target()
+            self._transition_safe(tgt, rsn)
+            return
+        phase_tag = "Phase 9" if sub == SubActivity.LOCAL_UPLOAD else "Phase 8"
+        self._last_route_label = f"{phase_tag} ({route.action})"
+        self.responseChanged.emit()
+
+    @Slot()
+    def _on_task_updated(self) -> None:
+        self.tasksChanged.emit()
+        self.stateInfoChanged.emit()
+
+    @Slot(object, object)
+    def _on_task_finished(self, _record: Any, outcome: Any) -> None:
+        self.tasksChanged.emit()
+        self.metricsChanged.emit()
+        if outcome is None:
+            tgt, rsn = self._standby_state_target()
+            self._transition_safe(tgt, rsn)
+            return
+        if isinstance(outcome, Exception):
+            self._last_answer_text = f"Task error: {outcome}"
+            self.responseChanged.emit()
+            self._log("ERROR", "Task", str(outcome))
+            self._transition_safe(AssistantState.ERROR, str(outcome))
+            self._speak_or_finish("That operation failed.")
+            return
+
+        assert isinstance(outcome, ActionExecutionOutcome)
+        phase_tag = "Phase 9" if outcome.sub_activity == SubActivity.LOCAL_UPLOAD or outcome.action in {"OPEN_LOCAL_AI", "STAGE_LOCAL_UPLOAD", "LOCAL_AI_UPLOAD", "CANCEL_UPLOAD", "SHOW_SELECTED_DOCUMENT"} else "Phase 8"
+        self._last_route_label = f"{phase_tag} ({outcome.action}, {outcome.latency_ms:.0f} ms)"
+        self._last_answer_text = outcome.spoken_response
+        if outcome.draft_text:
+            self._email_draft_text = outcome.draft_text
+        self.responseChanged.emit()
+        self.tasksChanged.emit()
+        self.localAiChanged.emit()
+
+        if outcome.cancelled:
+            self._actions.clear_pending_choices()
+            self.tasksChanged.emit()
+            self.localAiChanged.emit()
+            self._log("INFO", "Task", f"Cancelled: {outcome.action}")
+            self._speak_or_finish(outcome.spoken_response)
+            return
+
+        if outcome.waiting_for_user:
+            if outcome.staged_upload is not None:
+                self._log("INFO", "Local AI", f"On-screen confirmation required: {outcome.detail}")
+                self._transition_safe(AssistantState.WAITING_FOR_CONFIRMATION, outcome.spoken_response, sub=SubActivity.LOCAL_UPLOAD)
+            else:
+                self._log("INFO", "Files", f"Disambiguation required: {outcome.detail}")
+                self._transition_safe(AssistantState.WAITING_FOR_CONFIRMATION, outcome.spoken_response)
+            self._speak_or_finish(outcome.spoken_response)
+            return
+
+        if outcome.ok:
+            self._log("INFO", outcome.action, outcome.detail or outcome.spoken_response)
+            self._transition_safe(AssistantState.EXECUTING, outcome.spoken_response, sub=SubActivity.TASK_COMPLETED)
+            self._speak_or_finish(outcome.spoken_response)
+        else:
+            if outcome.blocked_requests:
+                for blocked in outcome.blocked_requests:
+                    self._log("WARNING", "Network Guard", blocked)
+            self._log("WARNING", outcome.action, outcome.detail or outcome.spoken_response)
+            self._transition_safe(AssistantState.ERROR, outcome.spoken_response)
+            self._speak_or_finish(outcome.spoken_response)
+
+    def _execute_user_request(self, text: str, *, context_text: str = "", from_voice: bool = False) -> None:
+        query = (text or "").strip()
+        if not query:
+            if from_voice:
+                self._transition_safe(AssistantState.IDLE, "Empty utterance")
+            return
+
+        self._audition.stop()
+        origin = "authenticated_owner" if from_voice else "control_center"
+        low_clean = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", query.lower())).strip()
+
+        # Voice confirmation alone MUST NEVER execute an upload; require explicit on-screen confirmation card click
+        if self._actions.has_staged_upload and low_clean in {
+            "yes", "yeah", "yep", "confirm", "confirm it", "confirm upload", "confirm the upload",
+            "confirm local upload", "proceed", "go ahead", "do it", "upload it", "yes upload it", "yes confirm",
+        }:
+            msg = "On-screen confirmation is required for file uploads. Review the card and click Confirm Local Upload."
+            self._last_route_label = "Confirmation Required"
+            self._last_answer_text = msg
+            self.responseChanged.emit()
+            self._log("WARNING", "Security Policy", "Blocked voice-only upload confirmation attempt; on-screen confirmation required")
+            self._transition_safe(AssistantState.WAITING_FOR_CONFIRMATION, msg, sub=SubActivity.LOCAL_UPLOAD)
+            self._speak_or_finish(msg)
+            return
+
+        if self._actions.has_pending_choices and low_clean in {"cancel", "never mind", "stop"}:
+            self._actions.clear_pending_choices()
+            self._tasks.resolve_waiting_task(TaskStatus.CANCELLED, "Disambiguation cancelled")
+            self._last_answer_text = "Selection cancelled."
+            self.responseChanged.emit()
+            self.tasksChanged.emit()
+            self.localAiChanged.emit()
+            self._speak_or_finish("Selection cancelled.")
+            return
+
+        if self._actions.has_staged_upload and low_clean in {"cancel", "never mind", "cancel upload", "cancel this upload"}:
+            self.cancelStagedUpload()
+            return
+
+        route = route_deterministic_command(
+            query,
+            self._config.applications,
+            destinations=self._config.registered_ai_destinations,
+        )
+        if route is not None and not route.used_llm:
+            self._last_route_label = f"Deterministic ({route.action})"
+            if route.action == "CANCEL_TASK":
+                self.cancelCurrentTask()
+                return
+            if route.action == "CANCEL_UPLOAD":
+                self.cancelStagedUpload()
+                return
+            if route.action == "STOP_SPEAKING":
+                self.stopSpeaking()
+                return
+            if route.action == "PAUSE_SPEAKING":
+                self.pauseSpeaking()
+                return
+            if route.action == "RESUME_SPEAKING":
+                self.resumeSpeaking()
+                return
+            if route.action == "MUTE_MICROPHONE":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                if not self.micMuted and self._mic_capturing:
+                    self.toggleMute()
+                elif self._sm.current_state != AssistantState.MICROPHONE_OFF:
+                    self._transition_safe(AssistantState.MICROPHONE_OFF, "Microphone muted")
+                self._log("INFO", "Router", "Deterministic mute executed (0 LLM inference)")
+                return
+            if route.action == "PAUSE_LISTENING":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                if not self.paused:
+                    self.togglePause()
+                return
+            if route.action == "RESUME_LISTENING":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                if self.paused:
+                    self.togglePause()
+                self._speak_or_finish(route.spoken_response)
+                return
+            if route.action == "HIDE_HUD":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                self.setHudVisible(False)
+                self._speak_or_finish(route.spoken_response)
+                return
+            if route.action == "SHOW_HUD":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                self.setHudVisible(True)
+                self._speak_or_finish(route.spoken_response)
+                return
+            if route.action == "BLOCKED_POLICY":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                self._log("WARNING", "Security Policy", f"Blocked {route.policy_reason} (utterance redacted, {len(query)} chars)")
+                self._transition_safe(AssistantState.ERROR, route.spoken_response)
+                self._speak_or_finish(route.spoken_response)
+                return
+            if route.action in {
+                "OPEN_APPLICATION",
+                "SWITCH_WINDOW",
+                "MINIMISE_WINDOW",
+                "MAXIMISE_WINDOW",
+                "RESTORE_WINDOW",
+                "CLOSE_WINDOW",
+                "SHOW_DESKTOP",
+                "RETURN_PREVIOUS_WINDOW",
+                "FIND_FILES",
+                "SHOW_RECENT_DOCUMENTS",
+                "SELECT_DISAMBIGUATION_OPTION",
+                "OPEN_LOCAL_AI",
+                "STAGE_LOCAL_UPLOAD",
+                "CANCEL_UPLOAD",
+                "SHOW_SELECTED_DOCUMENT",
+                "PREPARE_EMAIL_DRAFT",
+            }:
+                self._dispatch_phase8_route(route, query, origin=origin)
+                return
+
+        # LLM-assisted reasoning / natural Q&A / ambiguous intent path
+        if self._qwen is None:
+            self._last_route_label = "Unavailable"
+            self._last_answer_text = "The local Qwen3-0.6B model is unavailable."
+            self.responseChanged.emit()
+            self._speak_or_finish(self._last_answer_text)
+            return
+
+        if self._tts is not None and self._tts.is_speaking:
+            self._tts.stop_speaking()
+
+        self._transition_safe(AssistantState.INTERPRETING_COMMAND, "Thinking locally with Qwen3-0.6B")
+        self._last_route_label = "Qwen3-0.6B Thinking..."
+        self.responseChanged.emit()
+
+        ctx_source = context_text.strip() or self._last_answer_text
+        apps_payload = [{"id": a.id, "display_name": a.display_name} for a in self._config.applications]
+        ai_payload = [{"id": d.id, "name": d.name} for d in self._config.registered_ai_destinations if d.enabled]
+        detailed = bool(route.detailed_llm) if route is not None else False
+        allow_think = bool(route.allow_brief_reasoning) if route is not None else True
+        action_hint = route.action if route is not None else "AMBIGUOUS"
+
+        def _worker() -> None:
+            assert self._qwen is not None
+            if action_hint == "AMBIGUOUS":
+                cls_res = self._qwen.interpret_ambiguous_app_intent(query, apps_payload, local_ai_catalog=ai_payload)
+                if cls_res.ok and cls_res.routed_action in {"OPEN_APPLICATION", "OPEN_LOCAL_AI", "STAGE_LOCAL_UPLOAD"}:
+                    self._requestDoneSignal.emit({
+                        "kind": cls_res.routed_action.lower(),
+                        "target": cls_res.routed_target or "",
+                        "secondary_target": cls_res.secondary_target,
+                        "raw_query": query,
+                        "origin": origin,
+                        "latency_ms": cls_res.latency_ms,
+                        "load_ms": cls_res.load_ms,
+                        "reasoning": False,
+                    })
+                    return
+                if not cls_res.ok and cls_res.unavailable_reason == "memory_reserve":
+                    self._requestDoneSignal.emit({
+                        "kind": "answer",
+                        "ok": False,
+                        "text": "There isn't enough available memory to run the language model safely.",
+                        "latency_ms": cls_res.latency_ms,
+                        "load_ms": cls_res.load_ms,
+                        "reasoning": False,
+                    })
+                    return
+
+            use_ctx = ctx_source if action_hint == "SUMMARISE_CONTEXT" else ""
+            ans = self._qwen.generate_answer(
+                query,
+                context_text=use_ctx,
+                allow_brief_reasoning=allow_think,
+                detailed=detailed,
+            )
+            self._requestDoneSignal.emit({
+                "kind": "answer",
+                "ok": ans.ok,
+                "text": ans.final_text,
+                "latency_ms": ans.latency_ms,
+                "load_ms": ans.load_ms,
+                "reasoning": ans.used_reasoning,
+                "reasoning_tokens": ans.reasoning_tokens,
+            })
+
+        t = threading.Thread(target=_worker, name="noryx-qwen-worker", daemon=True)
+        self._llm_worker_thread = t
+        t.start()
+
+    @Slot(object)
+    def _on_request_finished(self, payload: Dict[str, Any]) -> None:
+        kind = str(payload.get("kind", "answer"))
+        lat = float(payload.get("latency_ms", 0.0))
+        req_origin = str(payload.get("origin", "control_center"))
+        raw_q = str(payload.get("raw_query", ""))
+        if kind == "open_application":
+            target_id = str(payload.get("target", ""))
+            self._log("INFO", "LLM Intent", f"Mapped to {target_id} in {lat:.0f} ms")
+            self._dispatch_phase8_route(
+                CommandRouteResult("OPEN_APPLICATION", True, True, f"Opening {target_id}.", target_id=target_id),
+                raw_q or target_id,
+                origin=req_origin,
+            )
+            return
+        if kind == "open_local_ai":
+            target_id = str(payload.get("target", ""))
+            self._log("INFO", "LLM Intent", f"Mapped to local AI '{target_id or 'default'}' in {lat:.0f} ms")
+            self._dispatch_phase8_route(
+                CommandRouteResult("OPEN_LOCAL_AI", True, True, "", target_id=target_id),
+                raw_q or "Open local AI",
+                origin=req_origin,
+            )
+            return
+        if kind == "stage_local_upload":
+            file_q = str(payload.get("target", ""))
+            dest_id = str(payload.get("secondary_target", ""))
+            self._log("INFO", "LLM Intent", f"Mapped to STAGE_LOCAL_UPLOAD '{file_q}' in {lat:.0f} ms")
+            self._dispatch_phase8_route(
+                CommandRouteResult("STAGE_LOCAL_UPLOAD", True, True, "", target_id=file_q, secondary_target=dest_id),
+                raw_q or file_q,
+                origin=req_origin,
+            )
+            return
+
+        text = str(payload.get("text", "")).strip()
+        used_r = bool(payload.get("reasoning", False))
+        self._last_route_label = f"Qwen3-0.6B ({'brief think' if used_r else 'fast'}, {lat:.0f} ms)"
+        self._last_answer_text = text
+        self.responseChanged.emit()
+        self.metricsChanged.emit()
+        self._log("INFO", "Qwen3", f"Generated final response ({lat:.0f} ms, think={used_r})")
+        self._speak_or_finish(text)
+
+    @Slot(str)
+    def submitLocalRequest(self, text: str) -> None:
+        self._execute_user_request(text, from_voice=False)
+
+    @Slot(bool, str)
+    def _on_qwen_status_changed(self, _loaded: bool, detail: str) -> None:
+        self._llm_status_text = detail
+        self.responseChanged.emit()
+        self.hudVisibilityChanged.emit()
+        self.metricsChanged.emit()
+
+    @Slot(str, str)
+    def _on_live_tts_state_changed(self, state_name: str, detail: str) -> None:
+        self._tts_status_text = detail
+        if state_name == "idle" and self._sm.current_state == AssistantState.SPEAKING and not self._sm.is_preview_active:
+            if self._actions.has_staged_upload:
+                self._sm.transition(AssistantState.WAITING_FOR_CONFIRMATION, "Review and confirm local upload on screen", sub=SubActivity.LOCAL_UPLOAD)
+            elif self._actions.has_pending_choices:
+                self._sm.transition(AssistantState.WAITING_FOR_CONFIRMATION, "Select matching file or folder")
+            else:
+                tgt, reason = self._standby_state_target()
+                self._sm.transition(tgt, reason)
+        self.speechPlaybackChanged.emit()
+        self.voiceSettingsChanged.emit()
+
+    @Slot(str)
+    def _on_live_tts_error(self, message: str) -> None:
+        self._tts_status_text = message
+        self._log("WARNING", "TTS", message)
+        if self._sm.current_state == AssistantState.SPEAKING and not self._sm.is_preview_active:
+            tgt, _ = self._standby_state_target()
+            self._sm.transition(tgt, message)
+        self.speechPlaybackChanged.emit()
+
+    @Slot(float, float)
+    def _on_tts_metrics(self, ttfa_ms: float, synth_ms: float) -> None:
+        self._log("INFO", "TTS", f"Spoke answer (TTFA {ttfa_ms:.0f} ms, synth {synth_ms:.0f} ms)")
+        self.voiceSettingsChanged.emit()
+        self.metricsChanged.emit()
+
+    @Slot(int)
+    def selectVoiceIndex(self, index: int) -> None:
+        if self._tts is None:
+            return
+        voices = self._tts.available_voices
+        if 0 <= int(index) < len(voices):
+            self._tts.select_voice(voices[int(index)].key)
+            self._log("INFO", "Voice", f"Selected voice: {voices[int(index)].display_name}")
+
+    @Slot(str)
+    def selectVoiceKey(self, key: str) -> None:
+        if self._tts is not None:
+            self._tts.select_voice(key)
+
+    @Slot()
+    def playSelectedVoiceSample(self) -> None:
+        if self._tts is None:
+            return
+        self._audition.stop()
+        self._transition_safe(AssistantState.SPEAKING, "Playing selected voice sample")
+        if not self._tts.play_sample():
+            self._transition_safe(AssistantState.IDLE, "Sample playback skipped")
+
+    @Slot()
+    def stopSpeaking(self) -> None:
+        self._audition.stop()
+        if self._tts is not None:
+            self._tts.stop_speaking()
+        self._transition_safe(AssistantState.IDLE, "Speech interrupted by user")
+        self.speechPlaybackChanged.emit()
+
+    @Slot()
+    def pauseSpeaking(self) -> None:
+        if self._tts is not None:
+            self._tts.pause_speaking()
+
+    @Slot()
+    def resumeSpeaking(self) -> None:
+        if self._tts is not None:
+            self._tts.resume_speaking()
+
+    @Slot(float)
+    def setVoiceSpeed(self, value: float) -> None:
+        if self._tts is not None:
+            self._tts.set_speed(float(value))
+
+    @Slot(float)
+    def setVoiceVolume(self, value: float) -> None:
+        if self._tts is not None:
+            self._tts.set_volume(float(value))
+
+    @Slot(bool)
+    def setAutoSpeakEnabled(self, enabled: bool) -> None:
+        if self._tts is not None:
+            self._tts.set_auto_speak(bool(enabled))
+
+    @Slot(bool)
+    def setClarityAudioEnabled(self, enabled: bool) -> None:
+        if self._tts is not None:
+            self._tts.set_clarity_enabled(bool(enabled))
+        self._audition.set_clarity_enabled(bool(enabled))
+        self.voiceSettingsChanged.emit()
+        self.auditionChanged.emit()
+
+    @Slot()
+    def unloadLlmModel(self) -> None:
+        if self._qwen is not None:
+            self._qwen.unload("Unloaded manually from Control Center")
+
+    @Property(list, notify=voiceSettingsChanged)
+    def voiceOptions(self) -> List[Dict[str, str]]:
+        if self._tts is None:
+            return []
+        return [
+            {
+                "key": v.key,
+                "display_name": v.display_name,
+                "engine_id": v.engine_id,
+                "engine_label": v.engine_label,
+                "voice_id": v.voice_id,
+                "accent": v.accent,
+                "license": v.license,
+            }
+            for v in self._tts.available_voices
+        ]
+
+    @Property(int, notify=voiceSettingsChanged)
+    def selectedVoiceIndex(self) -> int:
+        if self._tts is None:
+            return -1
+        for idx, v in enumerate(self._tts.available_voices):
+            if v.key == self._tts.selected_voice_key:
+                return idx
+        return 0 if self._tts.available_voices else -1
+
+    @Property(str, notify=voiceSettingsChanged)
+    def selectedVoiceKey(self) -> str:
+        return self._tts.selected_voice_key if self._tts is not None else ""
+
+    @Property(str, notify=voiceSettingsChanged)
+    def selectedVoiceLabel(self) -> str:
+        if self._tts is None or self._tts.selected_voice is None:
+            return "No local voice available"
+        return self._tts.selected_voice.display_name
+
+    @Property(float, notify=voiceSettingsChanged)
+    def voiceSpeed(self) -> float:
+        return self._tts.speed if self._tts is not None else 1.0
+
+    @Property(float, notify=voiceSettingsChanged)
+    def voiceVolume(self) -> float:
+        return self._tts.volume if self._tts is not None else 1.0
+
+    @Property(bool, notify=voiceSettingsChanged)
+    def autoSpeakEnabled(self) -> bool:
+        return self._tts.auto_speak if self._tts is not None else True
+
+    @Property(bool, notify=voiceSettingsChanged)
+    def clarityAudioEnabled(self) -> bool:
+        return self._tts.clarity_enabled if self._tts is not None else True
+
+    @Property(str, notify=voiceSettingsChanged)
+    def voiceEndpointSummary(self) -> str:
+        return self._tts.endpoint_summary if self._tts is not None else self._audition.endpoint_summary
+
+    @Property(str, notify=voiceSettingsChanged)
+    def loadedTtsLabel(self) -> str:
+        return self._tts.loaded_engine_label if self._tts is not None else "Unavailable"
+
+    @Property(float, notify=metricsChanged)
+    def ttsMemMb(self) -> float:
+        return self._tts.backend_memory_mb if self._tts is not None else 0.0
+
+    @Property(float, notify=metricsChanged)
+    def ttsTtfaMs(self) -> float:
+        return self._tts.last_ttfa_ms if self._tts is not None else 0.0
+
+    @Property(float, notify=metricsChanged)
+    def ttsTotalSynthMs(self) -> float:
+        return self._tts.last_synth_ms if self._tts is not None else 0.0
+
+    @Property(str, notify=speechPlaybackChanged)
+    def ttsPlaybackState(self) -> str:
+        return self._tts.playback_state if self._tts is not None else "idle"
+
+    @Property(bool, notify=speechPlaybackChanged)
+    def isSpeaking(self) -> bool:
+        return self._tts.is_speaking if self._tts is not None else False
+
+    @Property(bool, notify=speechPlaybackChanged)
+    def isSpeechPaused(self) -> bool:
+        return (self._tts.playback_state == "paused") if self._tts is not None else False
+
+    @Property(str, notify=speechPlaybackChanged)
+    def ttsStatusText(self) -> str:
+        return self._tts_status_text
+
+    @Property(str, notify=responseChanged)
+    def lastAnswerText(self) -> str:
+        return self._last_answer_text
+
+    @Property(str, notify=responseChanged)
+    def lastRouteLabel(self) -> str:
+        return self._last_route_label
+
+    @Property(str, notify=responseChanged)
+    def llmStatusText(self) -> str:
+        return self._llm_status_text
+
+    @Property(bool, notify=metricsChanged)
+    def llmLoaded(self) -> bool:
+        return self._qwen.is_loaded if self._qwen is not None else False
+
+    @Property(float, notify=metricsChanged)
+    def llmMemMb(self) -> float:
+        return self._qwen.process_memory_mb if self._qwen is not None else 0.0
+
+    @Property(float, notify=metricsChanged)
+    def llmLatencyMs(self) -> float:
+        return self._qwen.last_latency_ms if self._qwen is not None else 0.0
+
+    # --- Phase 8 Application Registry, Window Control, Search Roots, Disambiguation & Task Cancel ---
+    @Slot(str)
+    def launchApplication(self, app_id: str) -> None:
+        route = CommandRouteResult("OPEN_APPLICATION", True, False, f"Opening {app_id}.", target_id=app_id)
+        self._dispatch_phase8_route(route, f"Open {app_id}", origin="control_center")
+
+    @Slot(str)
+    def switchApplicationWindow(self, app_id: str) -> None:
+        route = CommandRouteResult("SWITCH_WINDOW", True, False, "", target_id=app_id)
+        self._dispatch_phase8_route(route, f"Switch to {app_id}", origin="control_center")
+
+    @Slot()
+    def scanDiscoveredApps(self) -> None:
+        def _work() -> None:
+            found: List[DiscoveredApp] = discover_installed_windows_apps(limit=60)
+            self._discovered_apps = [
+                {
+                    "id": d.id,
+                    "display_name": d.display_name,
+                    "executable_path": d.executable_path,
+                    "source": d.source,
+                }
+                for d in found
+            ]
+            self.discoveredAppsChanged.emit()
+            self._log("INFO", "Apps", f"Discovered {len(found)} installed Windows applications via Start Menu / Registry")
+
+        threading.Thread(target=_work, name="noryx-app-discover", daemon=True).start()
+
+    @Slot(str, str, str, str)
+    def addRegisteredApp(self, app_id: str, display_name: str, executable_path: str, backend: str = "uia") -> None:
+        ok, msg = self._config.add_user_application(
+            app_id=app_id,
+            display_name=display_name,
+            executable_path=executable_path,
+            window_backend=backend,
+        )
+        self._last_answer_text = msg
+        self.responseChanged.emit()
+        self.applicationsChanged.emit()
+        self._log("INFO" if ok else "WARNING", "Apps", msg)
+
+    @Slot(str)
+    def removeRegisteredApp(self, app_id: str) -> None:
+        if self._config.remove_user_application(app_id):
+            self.applicationsChanged.emit()
+            self._log("INFO", "Apps", f"Removed '{app_id}' from local registry")
+
+    @Slot(str)
+    def addSearchRoot(self, folder_path: str) -> None:
+        ok, msg = self._config.add_search_root(folder_path)
+        self._last_answer_text = msg
+        self.responseChanged.emit()
+        self.searchRootsChanged.emit()
+        self._log("INFO" if ok else "WARNING", "Files", msg)
+
+    @Slot(str)
+    def removeSearchRoot(self, folder_path: str) -> None:
+        if self._config.remove_search_root(folder_path):
+            self.searchRootsChanged.emit()
+            self._log("INFO", "Files", f"Removed permitted search folder: {folder_path}")
+
+    @Slot(int)
+    def openPendingChoice(self, one_based_index: int) -> None:
+        route = CommandRouteResult("SELECT_DISAMBIGUATION_OPTION", True, False, "", target_id=str(one_based_index))
+        self._dispatch_phase8_route(route, f"option {one_based_index}", origin="control_center")
+
+    @Slot()
+    def cancelCurrentTask(self) -> None:
+        self._actions.clear_pending_choices()
+        self._actions.clear_staged_upload()
+        cancelled = self._tasks.cancel_current()
+        self._last_answer_text = "Cancelled active operation." if cancelled else "No active operation to cancel."
+        self.responseChanged.emit()
+        self.tasksChanged.emit()
+        self.localAiChanged.emit()
+        if cancelled:
+            self._log("INFO", "Task", "Active operation cancelled by user")
+        tgt, rsn = self._standby_state_target()
+        self._transition_safe(tgt, rsn)
+
+    @Slot()
+    def copyEmailDraft(self) -> None:
+        if not self._email_draft_text:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._email_draft_text)
+        self._log("INFO", "Security", "Copied offline email draft to Windows clipboard")
+
+    @Slot()
+    def clearEmailDraft(self) -> None:
+        self._email_draft_text = ""
+        self.tasksChanged.emit()
+
+    @Property(list, notify=discoveredAppsChanged)
+    def discoveredApps(self) -> List[Dict[str, str]]:
+        return list(self._discovered_apps)
+
+    @Property(list, notify=searchRootsChanged)
+    def searchRoots(self) -> List[str]:
+        return [str(p) for p in self._config.search_roots]
+
+    @Property(list, notify=tasksChanged)
+    def pendingChoices(self) -> List[Dict[str, Any]]:
+        return self._actions.pending_choices
+
+    @Property(str, notify=tasksChanged)
+    def emailDraftText(self) -> str:
+        return self._email_draft_text
+
+    # --- Phase 9 Local AI Integrations & Verified On-Screen Upload ---
+    @Slot(str, str, str, str, str, str, str, str, bool, bool, bool)
+    @Slot(str, str, str, str, str, str, str, str, bool, bool, bool, str)
+    def addLocalAiDestination(
+        self,
+        dest_id: str,
+        name: str,
+        base_url: str,
+        mode: str = "playwright_dom",
+        upload_path: str = "/upload",
+        file_selector: str = "input[type='file']",
+        submit_selector: str = "button[type='submit'], button#upload-btn",
+        confirm_selector: str = "#upload-status",
+        offline_verified: bool = True,
+        no_cloud_plugins: bool = True,
+        no_external_sync: bool = True,
+        permitted_paths_csv: str = "/, /upload, /api",
+    ) -> None:
+        up = (upload_path or "/").strip()
+        if not up.startswith("/"):
+            up = "/" + up
+        parsed_paths: List[str] = []
+        for raw_p in (permitted_paths_csv or "/").split(","):
+            p = raw_p.strip()
+            if not p:
+                continue
+            if not p.startswith("/"):
+                p = "/" + p
+            if p not in parsed_paths:
+                parsed_paths.append(p)
+        for req_p in ("/", up):
+            if req_p not in parsed_paths:
+                parsed_paths.append(req_p)
+        # Never trust manual checkbox flags as proof of offline behavior: always register unverified and run live audit
+        ok, msg = self._config.add_local_destination(
+            dest_id=dest_id,
+            name=name,
+            base_url=base_url,
+            mode=mode or "playwright_dom",
+            upload_path=up,
+            permitted_paths=parsed_paths,
+            file_input_selector=file_selector or "input[type='file']",
+            submit_selector=submit_selector or "button[type='submit'], button#upload-btn",
+            confirm_selector=confirm_selector or "#upload-status",
+            offline_verified=False,
+            no_cloud_plugins=False,
+            no_external_sync=False,
+            require_live_verification=True,
+        )
+        self._last_route_label = "Phase 10 (Live Local AI Isolation Audit)"
+        self._last_answer_text = msg
+        self.responseChanged.emit()
+        self.localAiChanged.emit()
+        self.hudVisibilityChanged.emit()
+        self._log("INFO" if ok else "WARNING", "Local AI", msg)
+        if ok:
+            clean_id = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in dest_id.strip().lower()).strip("_")
+            self.probeLocalAiDestination(clean_id)
+
+    @Slot(str)
+    def removeLocalAiDestination(self, dest_id: str) -> None:
+        if self._config.remove_local_destination(dest_id):
+            if (self._actions.staged_upload or {}).get("destination_id", "").lower() == dest_id.lower():
+                self._actions.clear_staged_upload()
+            self.localAiChanged.emit()
+            self.hudVisibilityChanged.emit()
+            self._log("INFO", "Local AI", f"Removed local AI destination '{dest_id}'")
+
+    @Slot(str, bool)
+    def toggleLocalAiDestination(self, dest_id: str, enabled: bool) -> None:
+        ok, msg = self._config.set_local_destination_enabled(dest_id, enabled)
+        self._last_answer_text = msg
+        self.responseChanged.emit()
+        self.localAiChanged.emit()
+        self.hudVisibilityChanged.emit()
+        self._log("INFO" if ok else "WARNING", "Local AI", msg)
+
+    @Slot(str)
+    def probeLocalAiDestination(self, dest_id: str) -> None:
+        dest = next((d for d in self._config.registered_ai_destinations if d.id.lower() == dest_id.lower()), None)
+        if dest is None:
+            return
+
+        def _work() -> None:
+            res = probe_destination_offline_safety(dest)
+            self._probeDoneSignal.emit({
+                "dest_id": dest.id,
+                "name": dest.name,
+                "ok": res.ok,
+                "offline_safe": res.offline_safe,
+                "reachable": res.reachable,
+                "reason": res.reason,
+                "latency_ms": res.latency_ms,
+            })
+
+        threading.Thread(target=_work, name="noryx-ai-probe", daemon=True).start()
+
+    @Slot(object)
+    def _on_probe_finished(self, payload: Dict[str, Any]) -> None:
+        dest_id = str(payload.get("dest_id", ""))
+        offline_safe = bool(payload.get("offline_safe", False))
+        reachable = bool(payload.get("reachable", False))
+        reason = str(payload.get("reason", ""))
+        if not offline_safe or not reachable or not payload.get("ok"):
+            self._config.update_destination_verification(
+                dest_id,
+                offline_verified=False,
+                quarantine_reason=reason,
+            )
+            self._log("WARNING", "Network Guard", f"Unverified/disabled '{dest_id}': {reason}")
+        else:
+            self._config.update_destination_verification(
+                dest_id,
+                offline_verified=True,
+                quarantine_reason="",
+                enable_on_pass=True,
+            )
+            self._log("INFO", "Local AI", reason)
+        self._last_answer_text = reason
+        self.responseChanged.emit()
+        self.localAiChanged.emit()
+        self.hudVisibilityChanged.emit()
+
+    @Slot(str)
+    def openLocalAiApp(self, dest_id: str = "") -> None:
+        route = CommandRouteResult("OPEN_LOCAL_AI", True, False, "", target_id=dest_id)
+        self._dispatch_phase8_route(route, f"Open local AI {dest_id}".strip(), origin="control_center")
+
+    @Slot()
+    def confirmStagedUpload(self) -> None:
+        spec = self._actions.staged_upload
+        if spec is None:
+            self._last_answer_text = "No document is currently staged for upload."
+            self.responseChanged.emit()
+            return
+        summary = f"{spec.get('document_name', 'document')} -> {spec.get('destination_name', 'local AI')}"
+        self._transition_safe(AssistantState.EXECUTING, f"Uploading {summary}", sub=SubActivity.LOCAL_UPLOAD)
+        rec, rej = self._tasks.enqueue_task(
+            "LOCAL_AI_UPLOAD",
+            summary,
+            lambda cancel_ev: self._actions.confirm_staged_upload(
+                origin="control_center",
+                on_screen_confirmed=True,
+                cancel_event=cancel_ev,
+            ),
+            dedup_key=f"LOCAL_AI_UPLOAD:{spec.get('destination_id', '')}:{spec.get('document_name', '')}",
+        )
+        if rec is None:
+            self._last_answer_text = rej
+            self.responseChanged.emit()
+            return
+        self._last_route_label = "Phase 9 (Uploading via Loopback)"
+        self.responseChanged.emit()
+        self.tasksChanged.emit()
+
+    @Slot()
+    def cancelStagedUpload(self) -> None:
+        had_stage = self._actions.has_staged_upload
+        self._actions.clear_staged_upload()
+        self._actions.clear_pending_choices()
+        cur = self._tasks.current_task
+        had_running = bool(
+            cur is not None
+            and cur.action_name in {"LOCAL_AI_UPLOAD", "STAGE_LOCAL_UPLOAD", "OPEN_LOCAL_AI"}
+            and cur.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
+            and self._tasks.cancel_current()
+        )
+        self._tasks.resolve_waiting_task(TaskStatus.CANCELLED, "Upload cancelled by owner")
+        had = had_stage or had_running
+        msg = "Upload cancelled." if had else "No staged or active upload to cancel."
+        self._last_answer_text = msg
+        self.responseChanged.emit()
+        self.localAiChanged.emit()
+        self.tasksChanged.emit()
+        if had:
+            self._log("INFO", "Local AI", "Upload cancelled by user")
+        self._speak_or_finish(msg if had else "")
+
+    @Property(list, notify=localAiChanged)
+    def localAiDestinations(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for d in self._config.registered_ai_destinations:
+            up = d.upload_path if d.upload_path.startswith("/") else "/" + d.upload_path
+            out.append({
+                "id": d.id,
+                "name": d.name,
+                "base_url": d.base_url,
+                "upload_url": d.base_url.rstrip("/") + up,
+                "mode": d.mode,
+                "upload_path": up,
+                "file_input_selector": d.file_input_selector,
+                "submit_selector": d.submit_selector,
+                "confirm_selector": d.confirm_selector,
+                "enabled": bool(d.enabled),
+                "offline_verified": bool(d.offline_verified and d.no_cloud_plugins and d.no_external_sync),
+                "quarantine_reason": d.quarantine_reason,
+                "status_label": "VERIFIED LOOPBACK" if d.enabled else "DISABLED",
+            })
+        return out
+
+    @Property(bool, notify=localAiChanged)
+    def hasStagedUpload(self) -> bool:
+        return self._actions.has_staged_upload
+
+    @Property(dict, notify=localAiChanged)
+    def stagedUpload(self) -> Dict[str, Any]:
+        spec = self._actions.staged_upload
+        if spec is None:
+            return {
+                "document_name": "",
+                "full_path": "",
+                "size_bytes": 0,
+                "size_label": "",
+                "file_type": "",
+                "sha256_prefix": "",
+                "destination_id": "",
+                "destination_name": "",
+                "destination_url": "",
+                "mode": "",
+                "offline_verified": False,
+            }
+        return spec
+
+    @Property(list, notify=localAiChanged)
+    def lastBlockedRequests(self) -> List[str]:
+        return self._actions.last_blocked_requests
+
+    @Property(str, notify=localAiChanged)
+    def lastUploadReceipt(self) -> str:
+        return self._actions.last_receipt_proof
+
+    # --- Phase 10 Windows Firewall & Honest Security Audit ---
+    @Slot()
+    def refreshFirewallAudit(self) -> None:
+        if self._shutting_down:
+            return
+
+        def _work() -> None:
+            status = audit_windows_firewall_isolation()
+            if not self._shutting_down:
+                self._firewallAuditSignal.emit(status)
+
+        threading.Thread(target=_work, name="noryx-fw-audit", daemon=True).start()
+
+    @Slot(object)
+    def _on_firewall_audit_done(self, status: FirewallAuditStatus) -> None:
+        self._firewall_status = status
+        self.securityAuditChanged.emit()
+        self.hudVisibilityChanged.emit()
+        self._log("INFO", "Security", f"Firewall audit: {status.status_label}")
+
+    @Property(bool, notify=securityAuditChanged)
+    def firewallEnforced(self) -> bool:
+        return bool(self._firewall_status.enforced_and_verified)
+
+    @Property(str, notify=securityAuditChanged)
+    def firewallStatusLabel(self) -> str:
+        return self._firewall_status.status_label
+
+    @Property(str, notify=securityAuditChanged)
+    def firewallDetail(self) -> str:
+        return self._firewall_status.detail
