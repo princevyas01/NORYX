@@ -23,6 +23,9 @@ _KNOWN_FOLDER_GUIDS = (
     ("Desktop", "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}"),
     ("Documents", "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"),
     ("Downloads", "{374DE290-123F-4565-9164-39C4925E467B}"),
+    ("Pictures", "{33E28130-4E1E-4676-835A-98395C3BC3BB}"),
+    ("Music", "{4BD8D571-6D19-48D3-BE97-422220080E43}"),
+    ("Videos", "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}"),
 )
 
 
@@ -60,6 +63,9 @@ def resolve_known_windows_folders() -> Dict[str, Path]:
         "Desktop": [home / "Desktop", home / "OneDrive" / "Desktop"],
         "Documents": [home / "Documents", home / "OneDrive" / "Documents"],
         "Downloads": [home / "Downloads"],
+        "Pictures": [home / "Pictures", home / "OneDrive" / "Pictures"],
+        "Music": [home / "Music"],
+        "Videos": [home / "Videos"],
     }
     for label, cands in fallbacks.items():
         if label not in out:
@@ -141,6 +147,7 @@ class ConfigManager:
         self.user_destinations_path = self.local_data_dir / "local_destinations_user.json"
         self.defaults: Dict[str, Any] = {}
         self.applications: List[ApplicationEntry] = []
+        self._discovered_apps: Optional[List[ApplicationEntry]] = None
         self.search_roots: List[Path] = []
         self.known_folders: Dict[str, Path] = {}
         self.local_destinations: Dict[str, Any] = {}
@@ -169,6 +176,7 @@ class ConfigManager:
             self._resolve_application(item, user_added=is_u)
             for item, is_u in merged_items
         ]
+        self._discovered_apps = None
         self.known_folders = resolve_known_windows_folders()
         self.search_roots = self._load_search_roots()
         dest_raw = self._read_json(self.config_dir / "local_destinations.json")
@@ -176,6 +184,16 @@ class ConfigManager:
         user_dest_raw = self._read_json(self.user_destinations_path)
         combined = list(self.local_destinations.get("destinations", [])) + list(user_dest_raw.get("destinations", []))
         self.registered_ai_destinations = [self._build_destination(item) for item in combined]
+
+    @property
+    def all_applications(self) -> List[ApplicationEntry]:
+        """Return curated/user applications merged dynamically with discovered Windows apps."""
+        if self._discovered_apps is None:
+            from app.automation.app_launcher import discover_all_system_entries
+
+            curated_ids = {a.id.lower() for a in self.applications}
+            self._discovered_apps = discover_all_system_entries(exclude_ids=curated_ids)
+        return list(self.applications) + list(self._discovered_apps)
 
     def _default_search_roots(self) -> List[Path]:
         roots: List[Path] = []
