@@ -295,8 +295,9 @@ Window {
                             spacing: 10
 
                             NoryxButton {
-                                text: "Speak Command (Ctrl+Alt+N)"
-                                primary: true
+                                text: noryx.continuousListening ? "Stop Listening" : "Listen Continuously (Ctrl+Alt+N)"
+                                primary: !noryx.continuousListening
+                                danger: noryx.continuousListening
                                 enabledButton: !noryx.micMuted && noryx.micCapturing
                                 onClicked: noryx.speakCommandNow()
                             }
