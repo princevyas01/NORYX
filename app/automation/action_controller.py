@@ -16,6 +16,7 @@ from app.automation.local_ai_adapter import (
     open_local_ai_interface,
 )
 from app.automation.window_controller import WindowActionResult, WindowController
+from app.automation.math_engine import evaluate_spoken_math
 from app.automation import system_control as sysctrl
 from app.core.command_router import CommandRouteResult
 from app.core.configuration import ApplicationEntry, ConfigManager, LocalAiDestination
@@ -405,6 +406,36 @@ class ActionController:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
             )
 
+        # Safe deterministic local calculations (+ optional Calculator UI entry)
+        if action == "CALCULATE":
+            if cancel_event is not None and cancel_event.is_set():
+                return ActionExecutionOutcome(False, action, "Cancelled calculation.", "Cancelled", cancelled=True)
+            low_u = (raw_utterance or "").lower()
+            if "calculator" in low_u:
+                calc_wins = [
+                    w
+                    for w in self.window_controller.enumerate_windows(exclude_own=True, timeout_s=1.0)
+                    if "calculator" in w.title.lower() or "calculator" in w.process_name.lower()
+                ]
+                if not calc_wins:
+                    calc_entry = next((a for a in self._config.all_applications if a.id == "calculator" and a.available), None)
+                    if calc_entry is not None:
+                        launch_verified_application(
+                            calc_entry,
+                            self.window_controller,
+                            self._policy,
+                            reuse_existing=True,
+                            cancel_event=cancel_event,
+                        )
+                        time.sleep(0.35)
+            mres = evaluate_spoken_math(raw_utterance or route.target_id, self.window_controller)
+            return ActionExecutionOutcome(
+                mres.ok,
+                "CALCULATE",
+                mres.spoken_response,
+                f"expr={mres.expression} calc_ui={mres.sent_to_calculator}",
+            )
+
         # Native local Windows system & hardware actions
         if action in {
             "SET_VOLUME",
@@ -418,8 +449,10 @@ class ActionController:
             "LOCK_WORKSTATION",
             "SYSTEM_STATUS",
             "TIME_DATE",
+            "SCROLL_PAGE",
+            "FIND_IN_PAGE",
         }:
-            return self._execute_system_action(action, route.target_id, raw_utterance)
+            return self._execute_system_action(action, route.target_id, raw_utterance, extra=route.secondary_target)
 
         return ActionExecutionOutcome(False, action, "That operation isn't handled by the action controller.", "Unsupported")
 
@@ -432,7 +465,7 @@ class ActionController:
         except Exception:
             return default
 
-    def _execute_system_action(self, action: str, target_id: str, raw_utterance: str) -> ActionExecutionOutcome:
+    def _execute_system_action(self, action: str, target_id: str, raw_utterance: str, *, extra: str = "") -> ActionExecutionOutcome:
         res: sysctrl.SystemActionResult
         if action == "SET_VOLUME":
             res = sysctrl.set_system_volume(self._parse_int_target(target_id, 30))
@@ -454,6 +487,10 @@ class ActionController:
             res = sysctrl.lock_workstation()
         elif action == "TIME_DATE":
             res = sysctrl.read_time_date()
+        elif action == "SCROLL_PAGE":
+            res = sysctrl.scroll_active_window(target_id or "down", self.window_controller, amount=extra or "normal")
+        elif action == "FIND_IN_PAGE":
+            res = sysctrl.find_in_active_window(target_id or raw_utterance, self.window_controller)
         else:  # SYSTEM_STATUS
             res = sysctrl.read_system_status(target_id or "all")
         return ActionExecutionOutcome(
