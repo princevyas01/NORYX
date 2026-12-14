@@ -27,9 +27,10 @@
       "display_name": "Visual Studio Code",
       "candidate_paths": [
         "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
         "C:\\Program Files\\Microsoft VS Code\\Code.exe"
       ],
-      "which_names": ["code"],
+      "which_names": ["Code.exe"],
       "args": [],
       "window_backend": "uia"
     },
