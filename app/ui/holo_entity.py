@@ -272,15 +272,17 @@ class HoloEntityItem(QQuickPaintedItem):
         radius = n * 0.43
         yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
         rr = np.sqrt((xx - half) ** 2 + (yy - half) ** 2) / radius
-        pupil_mask = np.clip((rr - 0.036) / 0.044, 0.14, 1.0)
-        torus_ring = np.exp(-((rr - 0.085) ** 2) / 0.00075) * 0.88
-        inner_halo = np.exp(-rr / 0.22) * 0.52 * pupil_mask
-        # Subtle Fresnel outer sphere shell glow with smooth zero-boundary taper
-        outer_rim = np.exp(-((rr - 0.94) ** 2) / 0.007) * 0.15
-        edge_fade = np.clip((1.08 - rr) / 0.16, 0.0, 1.0)
-        outer_mist = np.exp(-(rr ** 2) / 0.34) * 0.11 * edge_fade
-        self._corona_map = (torus_ring + inner_halo + outer_rim + outer_mist).astype(np.float32)
-        self._corona_heat_map = np.clip(torus_ring * 0.85 + inner_halo * 0.65, 0.0, 1.2).astype(np.float32)
+        pupil_mask = np.clip((rr - 0.042) / 0.040, 0.08, 1.0)
+        torus_ring = np.exp(-((rr - 0.086) ** 2) / 0.00072) * 1.05
+        inner_halo = np.exp(-rr / 0.19) * 0.44 * pupil_mask
+        # Crisp inner eye halo without outer uniform fog ring on bright desktop backgrounds
+        outer_rim = np.exp(-((rr - 0.94) ** 2) / 0.0040) * 0.025
+        edge_fade = np.clip((1.03 - rr) / 0.12, 0.0, 1.0)
+        self._corona_map = (torus_ring + inner_halo + outer_rim).astype(np.float32)
+        self._corona_heat_map = np.clip(torus_ring * 0.92 + inner_halo * 0.68, 0.0, 1.25).astype(np.float32)
+        # Authentic dark central aperture contrast inside the molten eye ring (transparent everywhere outside sphere)
+        self._pupil_shadow = (np.exp(-(rr ** 2) / 0.0048) * 0.85 * np.clip((0.10 - rr) / 0.035, 0.0, 1.0)).astype(np.float32)
+        self._core_depth_tint = (np.exp(-(rr ** 2) / 0.055) * 0.16 * edge_fade).astype(np.float32)
 
     def bind_frame_callback(self, callback: Callable[[], None]) -> None:
         self._fps_callback = callback
@@ -408,14 +410,14 @@ class HoloEntityItem(QQuickPaintedItem):
 
         valid = (px >= 1) & (px < n - 1) & (py >= 1) & (py < n - 1)
         center_idx = py[valid] * n + px[valid]
-        vi = intensity[valid] * 0.72
+        vi = intensity[valid] * 0.88
         vh = (vi * ds.heat[valid]).astype(np.float32)
 
         # Fast C-loop bincount 5-tap Gaussian splat (~5x faster than np.add.at)
-        acc_i = self._corona_map.ravel() * (glow * 0.85)
-        acc_h = self._corona_heat_map.ravel() * (glow * 0.85)
+        acc_i = self._corona_map.ravel() * (glow * 0.82)
+        acc_h = self._corona_heat_map.ravel() * (glow * 0.82)
 
-        for off, w in ((0, 0.56), (-1, 0.11), (1, 0.11), (-n, 0.11), (n, 0.11)):
+        for off, w in ((0, 0.60), (-1, 0.10), (1, 0.10), (-n, 0.10), (n, 0.10)):
             idx = center_idx + off
             acc_i += np.bincount(idx, weights=vi * w, minlength=n_pix)
             acc_h += np.bincount(idx, weights=vh * w, minlength=n_pix)
@@ -423,15 +425,29 @@ class HoloEntityItem(QQuickPaintedItem):
         hdr = acc_i.reshape(n, n)
         heat_buf = acc_h.reshape(n, n)
 
-        # 2. Filmic molten-gold tone mapping
-        lum = 1.0 - np.exp(-hdr * 1.55)
-        hot = np.clip(heat_buf * 1.15 + np.maximum(0.0, hdr - 0.90) * 0.55, 0.0, 1.0)
+        # 2. Filmic molten-gold tone mapping with crisp opacity over light & dark desktops
+        hdr_clean = np.maximum(0.0, hdr - 0.015)
+        lum = 1.0 - np.exp(-hdr_clean * 1.68)
+        hot = np.clip(heat_buf * 1.15 + np.maximum(0.0, hdr_clean - 0.85) * 0.55, 0.0, 1.0)
+        part_alpha = 1.0 - np.exp(-hdr_clean * 2.55)
+
+        dark_occ = np.clip(self._pupil_shadow * (1.0 - 0.35 * p.muted_dim) + self._core_depth_tint * 0.45, 0.0, 0.86)
+        final_alpha = np.clip(np.maximum(part_alpha, dark_occ * 0.92), 0.0, 1.0)
+        glow_share = np.where(final_alpha > 1e-4, np.clip(lum / np.maximum(final_alpha, 1e-4), 0.0, 1.0), 0.0)
 
         warn = p.warning_mix
-        r_col = np.clip(lum * (238.0 + 17.0 * hot), 0, 255)
-        g_col = np.clip(lum * ((126.0 + 122.0 * hot) * (1.0 - 0.38 * warn)), 0, 255)
-        b_col = np.clip(lum * ((14.0 + 170.0 * (hot ** 1.75)) * (1.0 - 0.55 * warn)), 0, 255)
-        a_col = np.clip(lum * 255.0, 0, 255)
+        straight_r = 214.0 + 41.0 * hot
+        straight_g = (122.0 + 114.0 * hot) * (1.0 - 0.36 * warn)
+        straight_b = (12.0 + 150.0 * (hot ** 1.65)) * (1.0 - 0.55 * warn)
+        # Blend obsidian-amber pupil shadow cleanly behind bright molten particles inside core eye
+        mix_r = straight_r * glow_share + 18.0 * (1.0 - glow_share)
+        mix_g = straight_g * glow_share + 10.0 * (1.0 - glow_share)
+        mix_b = straight_b * glow_share + 2.0 * (1.0 - glow_share)
+
+        a_col = np.clip(final_alpha * 255.0, 0.0, 255.0)
+        r_col = np.clip(mix_r * final_alpha, 0.0, a_col)
+        g_col = np.clip(mix_g * final_alpha, 0.0, a_col)
+        b_col = np.clip(mix_b * final_alpha, 0.0, a_col)
 
         self._rgba[:, :, 0] = r_col.astype(np.uint8)
         self._rgba[:, :, 1] = g_col.astype(np.uint8)
