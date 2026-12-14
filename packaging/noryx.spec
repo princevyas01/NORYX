@@ -21,6 +21,7 @@ hiddenimports = [
     "win32con",
     "win32api",
     "win32process",
+    "win32clipboard",
     "pywintypes",
     "pythoncom",
     "comtypes",
