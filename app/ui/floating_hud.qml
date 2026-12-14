@@ -8,12 +8,12 @@ Window {
     id: hudWindow
     objectName: "floatingHudWindow"
     title: "NORYX Holographic Entity"
-    width: 344
-    height: 368
+    width: noryx.hudCompact ? 236 : 316
+    height: noryx.hudCompact ? 236 : 316
     visible: false
     color: "transparent"
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-    x: Screen.desktopAvailableWidth - width - 44
+    x: Screen.desktopAvailableWidth - width - 32
     y: Math.max(40, Math.round((Screen.desktopAvailableHeight - height) * 0.46))
 
     // Cardless completely transparent root — desktop shows directly behind the particles
@@ -31,8 +31,8 @@ Window {
             objectName: "holoSphereItem"
             anchors.top: parent.top
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 332
-            height: 332
+            width: noryx.hudCompact ? 196 : 276
+            height: noryx.hudCompact ? 196 : 276
 
             MouseArea {
                 id: dragArea
@@ -73,15 +73,15 @@ Window {
             }
         }
 
-        // Unobtrusive hover-only quick status / Mute / Hide bar (0 background chrome at rest)
+        // Unobtrusive hover-only compact status / Listen / Size / Mute / Hide bar
         Rectangle {
             visible: hudHover.hovered
             anchors.bottom: parent.bottom
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.bottomMargin: 4
-            width: hoverRow.implicitWidth + 16
-            height: 28
-            radius: 14
+            width: Math.min(parent.width - 8, hoverRow.implicitWidth + 14)
+            height: 26
+            radius: 13
             color: "#CC0B0E14"
             border.width: 1
             border.color: "#44C6831E"
@@ -89,37 +89,50 @@ Window {
             RowLayout {
                 id: hoverRow
                 anchors.centerIn: parent
-                spacing: 8
+                spacing: 4
 
                 Text {
-                    text: noryx.currentState + (noryx.subActivity !== "NONE" ? " · " + noryx.subActivity : "")
-                    color: "#F5B84B"
+                    text: noryx.continuousListening ? "LIVE" : (
+                        noryx.currentState === "MICROPHONE_OFF" ? "OFF" :
+                        noryx.currentState === "SPEAKING" ? "SPK" :
+                        noryx.currentState === "EXECUTING" ? "RUN" :
+                        noryx.currentState === "CAPTURING_COMMAND" ? "CAP" : "IDLE"
+                    )
+                    color: noryx.continuousListening ? "#5EDB96" : "#F5B84B"
                     font.family: "Consolas"
-                    font.pixelSize: 10
+                    font.pixelSize: 9
                     font.weight: Font.Bold
                 }
 
                 NoryxButton {
-                    text: "Speak"
-                    primary: true
-                    implicitWidth: 48
-                    implicitHeight: 20
+                    text: noryx.continuousListening ? "Stop" : "Listen"
+                    primary: !noryx.continuousListening
+                    danger: noryx.continuousListening
+                    implicitWidth: 46
+                    implicitHeight: 19
                     enabledButton: !noryx.micMuted && noryx.micCapturing
                     onClicked: noryx.speakCommandNow()
                 }
 
                 NoryxButton {
+                    text: noryx.hudCompact ? "L" : "S"
+                    implicitWidth: 24
+                    implicitHeight: 19
+                    onClicked: noryx.toggleHudSize()
+                }
+
+                NoryxButton {
                     text: noryx.micMuted ? "Unmute" : "Mute"
-                    implicitWidth: 52
-                    implicitHeight: 20
+                    implicitWidth: 46
+                    implicitHeight: 19
                     danger: noryx.micMuted
                     onClicked: noryx.toggleMute()
                 }
 
                 NoryxButton {
                     text: "Hide"
-                    implicitWidth: 42
-                    implicitHeight: 20
+                    implicitWidth: 36
+                    implicitHeight: 19
                     onClicked: noryx.setHudVisible(false)
                 }
             }
