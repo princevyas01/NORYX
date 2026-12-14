@@ -256,13 +256,13 @@ class HoloEntityItem(QQuickPaintedItem):
         self._last_tick = time.perf_counter()
         self._fps_callback: Callable[[], None] | None = None
 
-        self._res = 340
+        self._res = 260
         self._rgba = np.zeros((self._res, self._res, 4), dtype=np.uint8)
         self._precompute_corona_maps()
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
-        self._timer.setInterval(35)
+        self._timer.setInterval(26)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
@@ -351,13 +351,16 @@ class HoloEntityItem(QQuickPaintedItem):
             mask = layers == lid
             if np.any(mask):
                 ang = float(self._orbit_angles[idx]) * (1.0 - 0.55 * p.ring_alignment)
+                wobble = 0.09 * math.sin(ang * 1.25 + idx * 1.4) * (1.0 - 0.7 * p.ring_alignment)
                 ca, sa = math.cos(ang), math.sin(ang)
+                cw, sw = math.cos(wobble), math.sin(wobble)
                 axis_rot = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-                out[mask] = out[mask] @ axis_rot.T
+                wob_rot = np.array([[1.0, 0.0, 0.0], [0.0, cw, -sw], [0.0, sw, cw]], dtype=np.float32)
+                out[mask] = (out[mask] @ axis_rot.T) @ wob_rot.T
 
-        tilt_x = 0.22 + 0.06 * math.sin(self._base_angle * 0.5)
+        tilt_x = 0.24 + 0.08 * math.sin(self._base_angle * 0.65)
         tilt_y = self._base_angle
-        tilt_z = -0.10 + 0.04 * math.cos(self._base_angle * 0.4)
+        tilt_z = -0.10 + 0.06 * math.cos(self._base_angle * 0.45)
         rot = _rot_matrix(tilt_x, tilt_y, tilt_z)
         return out @ rot.T
 
@@ -368,20 +371,20 @@ class HoloEntityItem(QQuickPaintedItem):
         cx = cy = n * 0.5
         radius = n * 0.43
 
-        breath = 1.0 + 0.055 * math.sin(p.breath_phase)
+        breath = 1.0 + 0.065 * math.sin(p.breath_phase)
         glow = p.core_glow * breath * (1.0 - 0.58 * p.muted_dim)
 
         # 1. Rotate & project 3D particle structure
         rot_pts = self._transform_points(ds.positions, ds.layers, p)
         radial_mod = np.ones(len(rot_pts), dtype=np.float32)
         if p.radial_wave > 0.01:
-            radial_mod += 0.045 * p.radial_wave * np.sin(ds.radial_dist * 10.0 - p.pulse_phase * 2.0 * math.pi + ds.phase)
+            radial_mod += 0.055 * p.radial_wave * np.sin(ds.radial_dist * 10.0 - p.pulse_phase * 2.0 * math.pi + ds.phase)
         if p.inward_flow > 0.01:
             flow_off = (ds.phase / (2.0 * math.pi) + p.pulse_phase) % 1.0
-            radial_mod -= 0.08 * p.inward_flow * flow_off * (ds.layers == LAYER_FILAMENT)
+            radial_mod -= 0.085 * p.inward_flow * flow_off * (ds.layers == LAYER_FILAMENT)
         if p.outward_pulse > 0.01:
             crest = np.exp(-((ds.radial_dist - p.pulse_phase) ** 2) / 0.018)
-            radial_mod += 0.04 * p.outward_pulse * crest
+            radial_mod += 0.055 * p.outward_pulse * crest
         rot_pts *= radial_mod[:, None]
 
         cam_dist = 3.1
@@ -391,7 +394,8 @@ class HoloEntityItem(QQuickPaintedItem):
         py = np.rint(cy - rot_pts[:, 1] * radius * persp).astype(np.int32)
 
         depth_cue = np.clip((z_norm + 1.08) / 2.05, 0.24, 1.05)
-        intensity = ds.base_alpha * depth_cue * p.shell_brightness * (1.0 - 0.54 * p.muted_dim)
+        shimmer = 0.90 + 0.14 * np.sin(ds.phase * 2.0 + p.breath_phase * 2.1)
+        intensity = ds.base_alpha * shimmer * depth_cue * p.shell_brightness * (1.0 - 0.54 * p.muted_dim)
         intensity[ds.layers == LAYER_CORE] *= 0.72 + 0.42 * p.core_glow
 
         if p.scan_intensity > 0.01:
