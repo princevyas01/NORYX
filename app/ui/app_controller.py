@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime
+import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -26,6 +28,7 @@ from app.audio.wake_word import WakeWordDetector, _set_below_normal_priority
 from app.automation.action_controller import ActionController, ActionExecutionOutcome
 from app.automation.app_launcher import DiscoveredApp, discover_installed_windows_apps
 from app.automation.local_ai_adapter import probe_destination_offline_safety
+from app.automation import system_control as sysctrl
 from app.core.command_router import CommandRouteResult, route_deterministic_command
 from app.core.configuration import ConfigManager, LocalAiDestination
 from app.core.event_bus import EventBus
@@ -179,6 +182,12 @@ class NoryxController(QObject):
         # Phase 6 Local Qwen3-0.6B + Phase 7 Persistent User-Selectable TTS + Phase 8 Windows Automation
         self._qwen = qwen_engine
         self._tts = speech_output
+        self._prefs_path = self._config.local_data_dir / "runtime_prefs.json"
+        self._adaptive_ram_mode = self._load_adaptive_ram_pref()
+        if self._qwen is not None:
+            self._qwen._allow_commit_fn = self._has_commit_headroom
+        if self._tts is not None:
+            self._tts._allow_commit_fn = self._has_commit_headroom
         self._actions = action_controller or ActionController(self._config)
         self._discovered_apps: List[Dict[str, str]] = []
         self._email_draft_text = ""
@@ -187,7 +196,7 @@ class NoryxController(QObject):
         self._last_route_label = "Ready"
         self._llm_status_text = self._qwen.status_text if self._qwen is not None else "Unloaded"
         self._tts_status_text = "Ready"
-        self._action_status_text = f"{sum(1 for a in self._config.applications if a.available)} apps + UIA/Files active"
+        self._action_status_text = f"{sum(1 for a in self._config.applications if a.available)} curated + Windows apps/system controls active"
         self._error_reset_timer = QTimer(self)
         self._error_reset_timer.setSingleShot(True)
         self._error_reset_timer.timeout.connect(self._settle_from_error_or_completion)
@@ -267,8 +276,29 @@ class NoryxController(QObject):
     def attach_hotkey(self, hotkey: GlobalHotkeyManager) -> None:
         self._hotkey = hotkey
         self._hotkey.triggered.connect(self.toggleMute)
+        self._hotkey.pttTriggered.connect(self.speakCommandNow)
         self._hotkey.registrationChanged.connect(self._on_hotkey_status)
         self._hotkey.register()
+
+    def _load_adaptive_ram_pref(self) -> bool:
+        try:
+            if self._prefs_path.is_file():
+                data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+                if "adaptive_ram_mode" in data:
+                    return bool(data["adaptive_ram_mode"])
+        except Exception:
+            pass
+        return True
+
+    def _has_commit_headroom(self) -> bool:
+        if not self._adaptive_ram_mode:
+            return False
+        try:
+            avail_mb = psutil.virtual_memory().available / (1024.0 * 1024.0)
+            swap_free_mb = psutil.swap_memory().free / (1024.0 * 1024.0)
+            return avail_mb >= 256.0 and swap_free_mb >= 1536.0
+        except Exception:
+            return False
 
     def initialize_audio(self) -> None:
         """Enumerate WASAPI devices, open the shared capture stream, and start KWS."""
@@ -933,6 +963,45 @@ class NoryxController(QObject):
             self._log("INFO", "State", "Switched to PAUSED")
 
     @Slot()
+    def speakCommandNow(self) -> None:
+        """Directly start VAD voice capture without waiting for the wake phrase (Ctrl+Alt+N / UI / HUD)."""
+        if self._sm.is_preview_active:
+            return
+        if self._sm.current_state == AssistantState.MICROPHONE_OFF or not self._mic_capturing:
+            self._log("WARNING", "Audio", "Resume NORYX microphone (Ctrl+Alt+M) before speaking a command")
+            self._last_answer_text = "Microphone is muted. Resume the mic (Ctrl+Alt+M) and try again."
+            self.responseChanged.emit()
+            return
+        if self._tts is not None and self._tts.is_speaking:
+            self._tts.stop_speaking()
+        self._audition.stop()
+
+        cur = self._sm.current_state
+        if cur in {AssistantState.LISTENING, AssistantState.PAUSED}:
+            self._sm.transition(AssistantState.IDLE, "Switching to direct voice capture")
+            cur = self._sm.current_state
+        if cur != AssistantState.IDLE:
+            return
+
+        self._sm.transition(AssistantState.WAKE_DETECTED, "Direct voice capture triggered (Push-to-Talk)")
+        pre_audio = (
+            self._capture.ring_buffer.read_last(int(0.45 * 16000))
+            if self._capture is not None
+            else np.zeros(0, dtype=np.float32)
+        )
+        asr_cfg = self._config.defaults.get("asr", {})
+        if self._vad is not None and self._start_vad_capture(
+            pre_audio,
+            self._commandCapturedSignal.emit,
+            initial_wait=float(asr_cfg.get("initial_wait_seconds", 3.5)),
+            max_sec=float(asr_cfg.get("max_utterance_seconds", 10.0)),
+        ):
+            self._sm.transition(AssistantState.CAPTURING_COMMAND, "Listening for voice command (Speak now)")
+            self._log("INFO", "Voice", "Direct voice capture started (Ctrl+Alt+N / Push-to-Talk)")
+        else:
+            self._sm.transition(AssistantState.IDLE, "VAD capture unavailable")
+
+    @Slot()
     def toggleListeningMode(self) -> None:
         """Toggle between calm IDLE standby and live mic-reactive LISTENING mode."""
         cur = self._sm.current_state
@@ -1221,6 +1290,23 @@ class NoryxController(QObject):
     @Property(bool, notify=metricsChanged)
     def safetyReserveOk(self) -> bool:
         return self._snapshot.safety_reserve_ok
+
+    @Property(bool, notify=metricsChanged)
+    def adaptiveRamMode(self) -> bool:
+        return self._adaptive_ram_mode
+
+    @Slot(bool)
+    def setAdaptiveRamMode(self, enabled: bool) -> None:
+        self._adaptive_ram_mode = bool(enabled)
+        try:
+            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._prefs_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"adaptive_ram_mode": self._adaptive_ram_mode}, indent=2), encoding="utf-8")
+            os.replace(tmp, self._prefs_path)
+        except Exception:
+            pass
+        self._log("INFO", "Memory", f"Adaptive commit-aware memory mode {'enabled' if self._adaptive_ram_mode else 'disabled'}")
+        self.metricsChanged.emit()
 
     @Property(int, notify=metricsChanged)
     def safetyReserveMb(self) -> int:
@@ -1639,6 +1725,44 @@ class NoryxController(QObject):
             self._transition_safe(AssistantState.ERROR, outcome.spoken_response)
             self._speak_or_finish(outcome.spoken_response)
 
+    def _select_qwen_app_catalog(self, query: str, limit: int = 28) -> List[Dict[str, str]]:
+        """Prioritise query-matching installed apps + curated apps within Qwen's context budget."""
+        stop = {"open", "launch", "start", "run", "can", "you", "please", "the", "my", "app", "application", "program", "to", "for", "and"}
+        tokens = [t for t in re.findall(r"[a-z0-9]{2,}", (query or "").lower()) if t not in stop]
+        all_apps = list(self._config.all_applications)
+        scored: List[tuple[int, Any]] = []
+        for entry in all_apps:
+            if not entry.available:
+                continue
+            hints = " ".join(str(h).lower() for h in (entry.process_hints or []))
+            hay = f"{entry.id.lower()} {entry.display_name.lower()} {hints}"
+            hits = sum(1 for tok in tokens if tok in hay)
+            if hits > 0:
+                scored.append((hits, entry))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].display_name.lower()))
+
+        chosen: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        for _, entry in scored:
+            if entry.id not in seen:
+                chosen.append({"id": entry.id, "display_name": entry.display_name})
+                seen.add(entry.id)
+                if len(chosen) >= limit:
+                    return chosen
+        for entry in self._config.applications:
+            if entry.id not in seen:
+                chosen.append({"id": entry.id, "display_name": entry.display_name})
+                seen.add(entry.id)
+                if len(chosen) >= limit:
+                    return chosen
+        for entry in all_apps:
+            if entry.available and entry.id not in seen:
+                chosen.append({"id": entry.id, "display_name": entry.display_name})
+                seen.add(entry.id)
+                if len(chosen) >= limit:
+                    return chosen
+        return chosen
+
     def _execute_user_request(self, text: str, *, context_text: str = "", from_voice: bool = False) -> None:
         query = (text or "").strip()
         if not query:
@@ -1680,7 +1804,7 @@ class NoryxController(QObject):
 
         route = route_deterministic_command(
             query,
-            self._config.applications,
+            self._config.all_applications,
             destinations=self._config.registered_ai_destinations,
         )
         if route is not None and not route.used_llm:
@@ -1758,9 +1882,32 @@ class NoryxController(QObject):
                 "CANCEL_UPLOAD",
                 "SHOW_SELECTED_DOCUMENT",
                 "PREPARE_EMAIL_DRAFT",
+                "SET_VOLUME",
+                "VOLUME_STEP",
+                "MUTE_AUDIO",
+                "SET_BRIGHTNESS",
+                "BRIGHTNESS_STEP",
+                "MEDIA_CONTROL",
+                "SNAP_WINDOW",
+                "TAKE_SCREENSHOT",
+                "LOCK_WORKSTATION",
+                "SYSTEM_STATUS",
+                "TIME_DATE",
             }:
                 self._dispatch_phase8_route(route, query, origin=origin)
                 return
+
+        ctx_source = context_text.strip() or self._last_answer_text
+        if route is not None and route.action == "SUMMARISE_CONTEXT" and route.target_id == "__CLIPBOARD__":
+            clip_txt = sysctrl.read_clipboard_text()
+            if not clip_txt:
+                msg = "Your clipboard doesn't contain any text right now."
+                self._last_route_label = "Clipboard Empty"
+                self._last_answer_text = msg
+                self.responseChanged.emit()
+                self._speak_or_finish(msg)
+                return
+            ctx_source = clip_txt
 
         # LLM-assisted reasoning / natural Q&A / ambiguous intent path
         if self._qwen is None:
@@ -1777,8 +1924,7 @@ class NoryxController(QObject):
         self._last_route_label = "Qwen3-0.6B Thinking..."
         self.responseChanged.emit()
 
-        ctx_source = context_text.strip() or self._last_answer_text
-        apps_payload = [{"id": a.id, "display_name": a.display_name} for a in self._config.applications]
+        apps_payload = self._select_qwen_app_catalog(query, limit=28)
         ai_payload = [{"id": d.id, "name": d.name} for d in self._config.registered_ai_destinations if d.enabled]
         detailed = bool(route.detailed_llm) if route is not None else False
         allow_think = bool(route.allow_brief_reasoning) if route is not None else True
@@ -1787,10 +1933,33 @@ class NoryxController(QObject):
         def _worker() -> None:
             assert self._qwen is not None
             if action_hint == "AMBIGUOUS":
-                cls_res = self._qwen.interpret_ambiguous_app_intent(query, apps_payload, local_ai_catalog=ai_payload)
-                if cls_res.ok and cls_res.routed_action in {"OPEN_APPLICATION", "OPEN_LOCAL_AI", "STAGE_LOCAL_UPLOAD"}:
+                cls_res = self._qwen.interpret_ambiguous_app_intent(
+                    query,
+                    apps_payload,
+                    local_ai_catalog=ai_payload,
+                    include_system_actions=True,
+                )
+                dispatchable_qwen = {
+                    "OPEN_APPLICATION",
+                    "OPEN_LOCAL_AI",
+                    "STAGE_LOCAL_UPLOAD",
+                    "SET_VOLUME",
+                    "VOLUME_STEP",
+                    "MUTE_AUDIO",
+                    "SET_BRIGHTNESS",
+                    "BRIGHTNESS_STEP",
+                    "MEDIA_CONTROL",
+                    "SNAP_WINDOW",
+                    "TAKE_SCREENSHOT",
+                    "SYSTEM_STATUS",
+                    "TIME_DATE",
+                    "SWITCH_WINDOW",
+                    "FIND_FILES",
+                }
+                if cls_res.ok and cls_res.routed_action in dispatchable_qwen:
                     self._requestDoneSignal.emit({
-                        "kind": cls_res.routed_action.lower(),
+                        "kind": "dispatch_action",
+                        "action": cls_res.routed_action,
                         "target": cls_res.routed_target or "",
                         "secondary_target": cls_res.secondary_target,
                         "raw_query": query,
@@ -1800,11 +1969,16 @@ class NoryxController(QObject):
                         "reasoning": False,
                     })
                     return
-                if not cls_res.ok and cls_res.unavailable_reason == "memory_reserve":
+                if not cls_res.ok and cls_res.unavailable_reason in {"memory_reserve", "missing_server", "missing_model", "startup_failed", "policy_blocked"}:
+                    err_msg = (
+                        "There isn't enough available memory to run the language model safely."
+                        if cls_res.unavailable_reason == "memory_reserve"
+                        else f"The local Qwen3-0.6B model is unavailable ({cls_res.unavailable_reason})."
+                    )
                     self._requestDoneSignal.emit({
                         "kind": "answer",
                         "ok": False,
-                        "text": "There isn't enough available memory to run the language model safely.",
+                        "text": err_msg,
                         "latency_ms": cls_res.latency_ms,
                         "load_ms": cls_res.load_ms,
                         "reasoning": False,
@@ -1838,6 +2012,17 @@ class NoryxController(QObject):
         lat = float(payload.get("latency_ms", 0.0))
         req_origin = str(payload.get("origin", "control_center"))
         raw_q = str(payload.get("raw_query", ""))
+        if kind == "dispatch_action":
+            act = str(payload.get("action", "")).upper()
+            target_id = str(payload.get("target", ""))
+            sec_id = str(payload.get("secondary_target", "") or "")
+            self._log("INFO", "LLM Intent", f"Mapped {act} -> '{target_id}' in {lat:.0f} ms")
+            self._dispatch_phase8_route(
+                CommandRouteResult(act, True, True, "", target_id=target_id, secondary_target=sec_id),
+                raw_q or target_id or act,
+                origin=req_origin,
+            )
+            return
         if kind == "open_application":
             target_id = str(payload.get("target", ""))
             self._log("INFO", "LLM Intent", f"Mapped to {target_id} in {lat:.0f} ms")
@@ -1905,10 +2090,14 @@ class NoryxController(QObject):
     def _on_live_tts_error(self, message: str) -> None:
         self._tts_status_text = message
         self._log("WARNING", "TTS", message)
+        if not self._last_answer_text.strip():
+            self._last_answer_text = message
+            self.responseChanged.emit()
         if self._sm.current_state == AssistantState.SPEAKING and not self._sm.is_preview_active:
             tgt, _ = self._standby_state_target()
             self._sm.transition(tgt, message)
         self.speechPlaybackChanged.emit()
+        self.voiceSettingsChanged.emit()
 
     @Slot(float, float)
     def _on_tts_metrics(self, ttfa_ms: float, synth_ms: float) -> None:
