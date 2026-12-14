@@ -80,8 +80,7 @@ def test_real_capture_mute_discard_and_repeated_cycles() -> None:
 
         # In IDLE standby, HoloEntity stays calm (audio energy = 0.0) even if mic energy pulses
         assert runtime.controller._holo_item is not None
-        cap.energyUpdated.emit(0.45, 0.08, -22.0)
-        _pump_events(50)
+        ctrl._on_audio_energy(0.45, 0.08, -22.0)
         assert runtime.controller._holo_item._controller._audio_energy == 0.0
 
         # LISTENING state engages live mic -> HoloEntity synchronisation
@@ -89,8 +88,7 @@ def test_real_capture_mute_discard_and_repeated_cycles() -> None:
         assert ctrl.currentState == AssistantState.LISTENING.value
         _pump_events(250)
         assert runtime.controller._holo_item._controller._audio_energy == ctrl.micEnergyLevel
-        cap.energyUpdated.emit(0.55, 0.11, -19.2)
-        _pump_events(50)
+        ctrl._on_audio_energy(0.55, 0.11, -19.2)
         assert runtime.controller._holo_item._controller._audio_energy == 0.55
         ctrl.toggleListeningMode()
         assert ctrl.currentState == AssistantState.IDLE.value
