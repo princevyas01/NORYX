@@ -75,6 +75,9 @@ PERMITTED_PHASE8_ACTIONS = frozenset({
     "SYSTEM_STATUS",
     "TIME_DATE",
     "SPEAK_CLIPBOARD_SUMMARY",
+    "CALCULATE",
+    "SCROLL_PAGE",
+    "FIND_IN_PAGE",
 })
 
 DISALLOWED_SHELL_BINARIES = frozenset({
@@ -193,6 +196,15 @@ _PROHIBITED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
             re.IGNORECASE,
         ),
         "Accessing credentials, authentication stores, or performing payments is strictly prohibited.",
+    ),
+    (
+        "REMOTE_WEB_ACCESS",
+        re.compile(
+            r"\b(search\s+(?:on\s+)?(?:google|bing|duckduckgo|yahoo|youtube|internet|the\s+web|online)\b|browse\s+(?:the\s+)?(?:internet|web|online)|open\s+(?:google|youtube|amazon|reddit|wikipedia|facebook|twitter)\.com)\b"
+            r"|https?://(?!127\.0\.0\.1\b|localhost\b|\[::1\]\b)[a-z0-9\.-]+\.[a-z]{2,}",
+            re.IGNORECASE,
+        ),
+        "External web searches and remote website navigation are disabled in Local-Only Mode. Use local file search, in-page find, or offline Qwen knowledge.",
     ),
 )
 
