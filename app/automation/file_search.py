@@ -26,6 +26,8 @@ _SKIP_DIR_NAMES = frozenset({
     "$recycle.bin",
     "system volume information",
     ".toolchain",
+    "_internal",
+    "site-packages",
 })
 
 _DOC_EXTENSIONS = frozenset({".pdf", ".docx", ".doc", ".txt", ".md", ".rtf", ".xlsx", ".csv", ".pptx"})
@@ -135,8 +137,11 @@ def search_local_files(
     if m_folder:
         folder_name = re.sub(r"\s+", " ", m_folder.group(1)).strip()
         is_open_cmd = q_low.startswith("open ")
-        for cand in list(roots) + [kp for _lbl, kp in kf_map.items() if is_path_within_roots(kp, roots)]:
-            if cand.name.lower() == folder_name and cand.is_dir():
+        named_cands = [(r.name.lower(), r) for r in roots] + [
+            (_lbl.lower(), kp) for _lbl, kp in kf_map.items() if is_path_within_roots(kp, roots)
+        ]
+        for lbl, cand in named_cands:
+            if (cand.name.lower() == folder_name or lbl == folder_name) and cand.is_dir():
                 if is_open_cmd:
                     return open_local_target(str(cand), policy, origin=origin, is_dir=True, latency_base_ms=(time.perf_counter() - t0) * 1000.0)
                 st = cand.stat()
@@ -197,7 +202,10 @@ def search_local_files(
             else:
                 dirs[:] = [
                     d for d in dirs
-                    if d.lower() not in _SKIP_DIR_NAMES and not d.startswith(".") and not is_sensitive_path(cur_path / d)
+                    if d.lower() not in _SKIP_DIR_NAMES
+                    and not d.startswith(".")
+                    and not (d.lower() in {"dist", "build"} and ((cur_path / "app").is_dir() or (cur_path / "NORYX.spec").is_file()))
+                    and not is_sensitive_path(cur_path / d)
                 ]
 
             # Match subdirectories when folder search or general query
