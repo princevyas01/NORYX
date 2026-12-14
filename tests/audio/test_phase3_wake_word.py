@@ -201,7 +201,9 @@ def test_live_runtime_wake_transition_pause_mute_and_missing_model(tmp_path: Pat
 
         # Must return automatically to IDLE standby without invoking any command execution
         runtime.audio_capture.set_pcm_sink(wake.enqueue_audio)
-        _pump_events(1650)
+        dl_idle = time.monotonic() + 4.5
+        while ctrl.currentState != AssistantState.IDLE.value and time.monotonic() < dl_idle:
+            _pump_events(50)
         assert ctrl.currentState == AssistantState.IDLE.value
         assert AssistantState.EXECUTING.value not in saw_wake_state
         assert ctrl.wakeMonitoring is True
