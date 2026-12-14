@@ -288,12 +288,18 @@ Window {
                         }
 
                         // Action Strip
-                        RowLayout {
+                        Flow {
                             Layout.fillWidth: true
                             Layout.leftMargin: 24
                             Layout.rightMargin: 24
                             spacing: 10
 
+                            NoryxButton {
+                                text: "Speak Command (Ctrl+Alt+N)"
+                                primary: true
+                                enabledButton: !noryx.micMuted && noryx.micCapturing
+                                onClicked: noryx.speakCommandNow()
+                            }
                             NoryxButton {
                                 text: noryx.paused ? "Resume" : "Pause"
                                 primary: noryx.paused
@@ -323,7 +329,6 @@ Window {
                                 danger: true
                                 onClicked: noryx.cancelCurrentTask()
                             }
-                            Item { Layout.fillWidth: true }
                             NoryxButton {
                                 text: "Quit NORYX"
                                 danger: true
@@ -1103,6 +1108,8 @@ Window {
                                     TextField {
                                         id: localAskInput
                                         objectName: "localPromptInput"
+                                        Accessible.role: Accessible.EditableText
+                                        Accessible.name: "Local prompt input"
                                         Layout.fillWidth: true
                                         implicitHeight: 32
                                         placeholderText: "Ask locally (e.g. 'Explain what an API is.' or 'Open Calculator')"
@@ -2448,8 +2455,26 @@ Window {
                             }
                             MetricRow {
                                 label: "OS Memory Safety Reserve (3.0 GB)"
-                                value: noryx.safetyReserveOk ? "HEALTHY (>= 3.0 GB free)" : "LOW MEMORY PRESSURE"
-                                valueColor: noryx.safetyReserveOk ? "#75C694" : "#DF7D6C"
+                                value: noryx.safetyReserveOk
+                                       ? "HEALTHY (>= 3.0 GB free)"
+                                       : (noryx.adaptiveRamMode ? "ADAPTIVE COMMIT HEADROOM ACTIVE" : "LOW MEMORY PRESSURE")
+                                valueColor: noryx.safetyReserveOk ? "#75C694" : (noryx.adaptiveRamMode ? "#E5B567" : "#DF7D6C")
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                Text {
+                                    text: "Adaptive Memory Mode (use Windows pagefile commit headroom when RAM < 3 GB)"
+                                    color: "#AEB8C8"
+                                    font.pixelSize: 12
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                }
+                                NoryxButton {
+                                    text: noryx.adaptiveRamMode ? "Adaptive ON" : "Strict 3 GB Only"
+                                    primary: noryx.adaptiveRamMode
+                                    onClicked: noryx.setAdaptiveRamMode(!noryx.adaptiveRamMode)
+                                }
                             }
                             MetricRow {
                                 label: "Audio Ring Buffer (In-Memory)"
@@ -2458,12 +2483,13 @@ Window {
                                 note: "16 kHz mono float32 circular buffer; discarded immediately on mute"
                             }
                             MetricRow {
-                                label: "Model Residency"
-                                value: (noryx.wakeLoaded ? "KWS: Loaded (INT8 · 1 thread)" : "KWS: Unloaded")
-                                       + " · " + (noryx.asrLoaded ? "ASR: Whisper base.en INT8" : "ASR: On-Demand")
-                                       + " · " + (noryx.llmLoaded ? ("LLM: Qwen3 (" + noryx.llmMemMb.toFixed(0) + " MB)") : "LLM: Unloaded")
-                                       + " · " + (noryx.ttsMemMb > 0 ? (noryx.loadedTtsLabel + " (" + noryx.ttsMemMb.toFixed(0) + " MB)") : "TTS: Unloaded")
+                                label: "Model Residency & Managed Processes"
+                                value: (noryx.wakeLoaded ? "KWS: Loaded (INT8 · 1T)" : "KWS: Unloaded")
+                                       + " · " + (noryx.asrLoaded ? "ASR: Whisper INT8" : "ASR: On-Demand")
+                                       + " · " + (noryx.llmLoaded ? ("LLM: Qwen3 (" + noryx.llmMemMb.toFixed(0) + " MB)") : (noryx.llmStatusText.indexOf("missing") >= 0 ? "LLM: Missing" : "LLM: On-Demand Ready"))
+                                       + " · " + (noryx.ttsMemMb > 0 ? (noryx.loadedTtsLabel + " (" + noryx.ttsMemMb.toFixed(0) + " MB)") : "TTS: On-Demand Ready")
                                 valueColor: noryx.wakeLoaded ? "#F5B84B" : "#8F9BAD"
+                                note: "Internal child runtimes (llama-server.exe, pocket-tts.exe, noryx-kokoro-worker.exe) use loopback / private stdio IPC only and auto-stop with NORYX."
                                 showSeparator: false
                             }
                         }
@@ -2636,7 +2662,14 @@ Window {
                                 valueColor: noryx.asrLatencyMs > 0 ? "#F5B84B" : "#8F9BAD"
                                 note: "Executes strictly AFTER owner verification succeeds"
                             }
-                            MetricRow { label: "LLM / Action / TTS"; value: "Not measured (Phases 6-8 pending)"; valueColor: "#8F9BAD"; showSeparator: false }
+                            MetricRow {
+                                label: "LLM & Voice Synthesis (Qwen3 / TTS)"
+                                value: (noryx.llmLoaded ? ("Qwen3 Loaded (" + noryx.llmMemMb.toFixed(0) + " MB)") : noryx.llmStatusText)
+                                       + " | "
+                                       + (noryx.ttsTtfaMs > 0 ? ("TTS TTFA " + noryx.ttsTtfaMs.toFixed(0) + " ms") : noryx.ttsStatusText)
+                                valueColor: noryx.llmLoaded ? "#75C694" : "#F5B84B"
+                                showSeparator: false
+                            }
                         }
 
                         // Event Log
