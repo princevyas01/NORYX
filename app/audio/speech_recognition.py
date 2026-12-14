@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 from pathlib import Path
 import re
 import threading
@@ -24,6 +25,7 @@ class AsrConfig:
     model_dir: Path
     num_threads: int = 2
     sample_rate: int = 16000
+    idle_unload_seconds: int = 90
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ class SpeechRecognizer(QObject):
         self._cfg = config
         self._lock = threading.RLock()
         self._rec: Optional[sherpa_onnx.OfflineRecognizer] = None
+        self._last_used_mono: float = 0.0
         self._last_error = ""
 
     @property
@@ -76,6 +79,7 @@ class SpeechRecognizer(QObject):
 
     def ensure_loaded(self) -> bool:
         with self._lock:
+            self._last_used_mono = time.monotonic()
             if self._rec is not None:
                 return True
             self._last_error = ""
@@ -106,7 +110,20 @@ class SpeechRecognizer(QObject):
             was_loaded = self._rec is not None
             self._rec = None
         if was_loaded:
+            gc.collect()
             self.asrStatusChanged.emit(False, "ASR unloaded (standby / memory save)")
+
+    def maybe_unload_if_idle(self, avail_memory_mb: Optional[float] = None, *, reserve_mb: int = 3072) -> bool:
+        """Unload Whisper base.en after idle timeout or memory pressure to reclaim ~183 MB."""
+        with self._lock:
+            if self._rec is None:
+                return False
+            idle_s = time.monotonic() - self._last_used_mono
+        limit_s = max(15, int(self._cfg.idle_unload_seconds))
+        if idle_s >= float(limit_s) or (avail_memory_mb is not None and float(avail_memory_mb) < float(reserve_mb) * 0.85):
+            self.unload()
+            return True
+        return False
 
     def transcribe(self, audio_16k: np.ndarray) -> TranscriptResult:
         """Transcribe verified 16 kHz mono float32 utterance and validate certainty."""
@@ -140,6 +157,7 @@ class SpeechRecognizer(QObject):
             st.accept_waveform(self._cfg.sample_rate, arr)
             self._rec.decode_stream(st)
             raw_text = str(st.result.text).strip()
+            self._last_used_mono = time.monotonic()
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         cmd_text = strip_wake_prefix(raw_text)
