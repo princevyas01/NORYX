@@ -12,6 +12,9 @@ Rectangle {
     implicitHeight: 32
     radius: 4
     opacity: enabledButton ? 1.0 : 0.45
+    Accessible.role: Accessible.Button
+    Accessible.name: root.text
+    Accessible.onPressAction: if (root.enabledButton) root.clicked()
 
     color: {
         if (!enabledButton) return "#10141B"
