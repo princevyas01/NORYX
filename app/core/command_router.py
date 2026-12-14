@@ -124,6 +124,95 @@ _QUESTION_STARTERS = (
     "can you explain", "could you explain", "summarize ", "summarise ",
 )
 
+_TENS_WORDS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_UNIT_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+
+
+def _extract_percent(text: str) -> Optional[int]:
+    m = re.search(r"\b(\d{1,3})\s*(?:percent|%)?", text)
+    if m:
+        return max(0, min(100, int(m.group(1))))
+    m_comp = re.search(
+        r"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine))?\b",
+        text,
+    )
+    if m_comp:
+        val = _TENS_WORDS[m_comp.group(1)] + (_UNIT_WORDS[m_comp.group(2)] if m_comp.group(2) else 0)
+        return max(0, min(100, val))
+    for tok, fixed in (("hundred", 100), ("full", 100), ("max", 100), ("half", 50)):
+        if re.search(rf"\b{tok}\b", text):
+            return fixed
+    for word, val in sorted(_UNIT_WORDS.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"\b{re.escape(word)}\b", text):
+            return val
+    return None
+
+
+def _route_system_and_media(norm: str) -> Optional[CommandRouteResult]:
+    """Match direct Windows system, hardware, media, clock, screenshot & info commands."""
+    # Time & Date
+    if any(p in norm for p in ("what time is it", "current time", "tell me the time", "what is the time", "what day is it", "what is the date", "today's date", "todays date")):
+        return CommandRouteResult("TIME_DATE", True, False, "")
+
+    # Battery & Resource queries
+    if any(p in norm for p in ("battery level", "battery status", "battery percentage", "how much battery", "check battery")):
+        return CommandRouteResult("SYSTEM_STATUS", True, False, "", target_id="battery")
+    if any(p in norm for p in ("cpu usage", "ram usage", "memory usage", "disk space", "storage space", "system status", "system info", "how is my ram", "how is cpu")):
+        return CommandRouteResult("SYSTEM_STATUS", True, False, "", target_id="all")
+
+    # Screenshot & Lock screen
+    if any(p in norm for p in ("take a screenshot", "take screenshot", "capture screenshot", "capture the screen", "screenshot")):
+        return CommandRouteResult("TAKE_SCREENSHOT", True, False, "")
+    if norm in {"lock screen", "lock the screen", "lock computer", "lock my computer", "lock pc", "lock workstation"}:
+        return CommandRouteResult("LOCK_WORKSTATION", True, False, "")
+
+    # Snap foreground window
+    if norm in {"snap left", "snap window left", "snap to left", "snap this window left", "move window left"}:
+        return CommandRouteResult("SNAP_WINDOW", True, False, "", target_id="left")
+    if norm in {"snap right", "snap window right", "snap to right", "snap this window right", "move window right"}:
+        return CommandRouteResult("SNAP_WINDOW", True, False, "", target_id="right")
+
+    # Audio volume & system mute (keep NORYX microphone phrases distinct above!)
+    if norm in {"mute audio", "mute sound", "mute volume", "mute system audio", "mute speakers"}:
+        return CommandRouteResult("MUTE_AUDIO", True, False, "", target_id="mute")
+    if norm in {"unmute audio", "unmute sound", "unmute volume", "unmute system audio", "unmute speakers"}:
+        return CommandRouteResult("MUTE_AUDIO", True, False, "", target_id="unmute")
+    if "volume" in norm or "sound" in norm:
+        if any(k in norm for k in ("up", "increase", "raise", "louder", "higher")):
+            return CommandRouteResult("VOLUME_STEP", True, False, "", target_id="10")
+        if any(k in norm for k in ("down", "decrease", "lower", "quieter", "softer")):
+            return CommandRouteResult("VOLUME_STEP", True, False, "", target_id="-10")
+        pct = _extract_percent(norm)
+        if pct is not None and any(k in norm for k in ("set", "to", "at", "volume")):
+            return CommandRouteResult("SET_VOLUME", True, False, "", target_id=str(pct))
+
+    # Display brightness
+    if "brightness" in norm or "screen" in norm:
+        if "brightness" in norm and any(k in norm for k in ("up", "increase", "raise", "brighter", "higher")):
+            return CommandRouteResult("BRIGHTNESS_STEP", True, False, "", target_id="15")
+        if ("brightness" in norm and any(k in norm for k in ("down", "decrease", "lower", "dimmer"))) or norm in {"dim the screen", "dim screen"}:
+            return CommandRouteResult("BRIGHTNESS_STEP", True, False, "", target_id="-15")
+        if "brightness" in norm:
+            pct = _extract_percent(norm)
+            if pct is not None:
+                return CommandRouteResult("SET_BRIGHTNESS", True, False, "", target_id=str(pct))
+
+    # Media transport
+    if any(p in norm for p in ("play pause", "pause music", "play music", "pause media", "resume music", "toggle music")):
+        return CommandRouteResult("MEDIA_CONTROL", True, False, "", target_id="play_pause")
+    if any(p in norm for p in ("next track", "next song", "skip track", "skip song")):
+        return CommandRouteResult("MEDIA_CONTROL", True, False, "", target_id="next")
+    if any(p in norm for p in ("previous track", "previous song", "last song", "prev track")):
+        return CommandRouteResult("MEDIA_CONTROL", True, False, "", target_id="prev")
+    return None
+
 
 def evaluate_policy_restrictions(text: str) -> Optional[CommandRouteResult]:
     """Enforce central Local-Only and read-only safety restrictions before routing any command."""
@@ -216,6 +305,10 @@ def route_deterministic_command(
     if norm in {"show hud", "show the hud", "show hologram"}:
         return CommandRouteResult("SHOW_HUD", True, False, "Showing HUD.")
 
+    sys_route = _route_system_and_media(norm)
+    if sys_route is not None:
+        return sys_route
+
     # Safe local email draft preparation only (never transmits or opens webmail)
     if _EMAIL_DRAFT_RE.match(norm):
         return CommandRouteResult(
@@ -284,7 +377,7 @@ def route_deterministic_command(
             if stripped_my == d.id.lower() or stripped_my == d.name.lower():
                 return CommandRouteResult("OPEN_LOCAL_AI", True, False, "", target_id=d.id)
 
-        if any(tok in raw_target for tok in ("folder", "directory")) or raw_target.startswith("my "):
+        if any(tok in raw_target for tok in ("folder", "directory")) or stripped_my in {"downloads", "documents", "desktop", "pictures", "music", "videos", "screenshots"}:
             return CommandRouteResult("FIND_FILES", True, False, "", target_id=(text or "").strip())
 
         matched_app = match_registered_application(raw_target, applications)
@@ -306,8 +399,8 @@ def route_deterministic_command(
                 policy_reason="Unavailable application",
             )
 
-        # If target looks like an explicit file/extension (e.g. "open report.pdf"), route to read-only file lookup
-        if re.search(r"\.[a-z0-9]{2,5}$", raw_target):
+        # If target looks like an explicit file/document (e.g. "open report.pdf" or "open my resume"), route to read-only file lookup
+        if re.search(r"\.[a-z0-9]{2,5}$", raw_target) or any(w in stripped_my.split() for w in ("file", "document", "report", "resume", "cv", "invoice", "pdf", "spreadsheet", "notes")):
             return CommandRouteResult("FIND_FILES", True, False, "", target_id=(text or "").strip())
 
     # Local AI file upload staging ("Upload my project report", "Upload the latest PDF from Downloads")
@@ -337,6 +430,16 @@ def route_deterministic_command(
 
     # Summarisation & question routing indicators -> on-demand Qwen3-0.6B
     detailed = any(k in norm for k in ("in detail", "detailed explanation", "explain more", "longer answer", "step by step"))
+    if any(k in norm for k in ("clipboard", "what i copied", "copied text")):
+        return CommandRouteResult(
+            action="SUMMARISE_CONTEXT",
+            permitted=True,
+            used_llm=True,
+            spoken_response="",
+            target_id="__CLIPBOARD__",
+            detailed_llm=detailed,
+            allow_brief_reasoning=False,
+        )
     if norm.startswith("summarise") or norm.startswith("summarize") or "summarise this" in norm or "summarize this" in norm:
         return CommandRouteResult(
             action="SUMMARISE_CONTEXT",
