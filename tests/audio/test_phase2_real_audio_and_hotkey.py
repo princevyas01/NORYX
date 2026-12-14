@@ -71,13 +71,27 @@ def test_real_capture_mute_discard_and_repeated_cycles() -> None:
         max_rms = max(ev[1] for ev in energy_events)
         assert max_rms >= 0.0 and np.isfinite(max_rms)
 
-        # In IDLE standby, HoloEntity must stay calm (audio energy = 0.0); LISTENING engages mic energy
+        # Device selection through controller preserves active 16 kHz capture
+        assert len(ctrl.audioDeviceItems) >= 1
+        ctrl.selectAudioDevice(ctrl.activeDeviceIndex)
+        _pump_events(120)
+        assert ctrl.micCapturing is True
+        assert cap.is_capturing is True
+
+        # In IDLE standby, HoloEntity stays calm (audio energy = 0.0) even if mic energy pulses
         assert runtime.controller._holo_item is not None
+        cap.energyUpdated.emit(0.45, 0.08, -22.0)
+        _pump_events(50)
         assert runtime.controller._holo_item._controller._audio_energy == 0.0
+
+        # LISTENING state engages live mic -> HoloEntity synchronisation
         ctrl.toggleListeningMode()
         assert ctrl.currentState == AssistantState.LISTENING.value
         _pump_events(250)
         assert runtime.controller._holo_item._controller._audio_energy == ctrl.micEnergyLevel
+        cap.energyUpdated.emit(0.55, 0.11, -19.2)
+        _pump_events(50)
+        assert runtime.controller._holo_item._controller._audio_energy == 0.55
         ctrl.toggleListeningMode()
         assert ctrl.currentState == AssistantState.IDLE.value
         assert runtime.controller._holo_item._controller._audio_energy == 0.0
@@ -208,10 +222,16 @@ def test_device_disconnect_and_invalid_device_recovery() -> None:
         assert rb.available_samples == 0
         assert errors and "Simulated USB microphone disconnect" in errors[-1]
 
-        # Recovery must succeed cleanly on next start()
+        # Recovery and explicit device switch must succeed cleanly on next start()
         assert cap.start(refresh_devices=True) is True
         _pump_events(150)
         assert cap.is_capturing is True
+        active_dev = cap.active_device
+        assert active_dev is not None
+        assert cap.switch_device(active_dev.index) is True
+        _pump_events(150)
+        assert cap.is_capturing is True
+        assert rb.available_samples > 0
     finally:
         cap.stop(clear_buffer=True)
 
