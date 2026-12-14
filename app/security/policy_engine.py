@@ -62,6 +62,19 @@ PERMITTED_PHASE8_ACTIONS = frozenset({
     "LOCAL_AI_UPLOAD",
     "CANCEL_UPLOAD",
     "SHOW_SELECTED_DOCUMENT",
+    # Safe local Windows operator & hardware controls:
+    "SET_VOLUME",
+    "VOLUME_STEP",
+    "MUTE_AUDIO",
+    "SET_BRIGHTNESS",
+    "BRIGHTNESS_STEP",
+    "MEDIA_CONTROL",
+    "SNAP_WINDOW",
+    "TAKE_SCREENSHOT",
+    "LOCK_WORKSTATION",
+    "SYSTEM_STATUS",
+    "TIME_DATE",
+    "SPEAK_CLIPBOARD_SUMMARY",
 })
 
 DISALLOWED_SHELL_BINARIES = frozenset({
@@ -88,6 +101,17 @@ DISALLOWED_SHELL_BINARIES = frozenset({
 })
 
 ALLOWED_URI_PREFIXES = ("ms-settings:",)
+_APPSFOLDER_URI_RE = re.compile(r"^shell:AppsFolder\\[A-Za-z0-9._!\\-]+$")
+
+
+def _is_safe_uri_target(target: str) -> bool:
+    low = target.lower()
+    if any(low.startswith(pref) for pref in ALLOWED_URI_PREFIXES):
+        return True
+    if _APPSFOLDER_URI_RE.fullmatch(target):
+        stem = target.rsplit("\\", 1)[-1].lower()
+        return not any(b.replace(".exe", "") == stem or b in stem for b in DISALLOWED_SHELL_BINARIES)
+    return False
 
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$<>]|&&|\|\|")
 
@@ -308,7 +332,7 @@ class PolicyEngine:
         """Verify that a registered app entry cannot execute arbitrary shells, scripts, or unsafe URIs."""
         target = (entry.resolved_target or "").strip()
         if entry.is_uri:
-            if not any(target.lower().startswith(pref) for pref in ALLOWED_URI_PREFIXES):
+            if not _is_safe_uri_target(target):
                 return PermissionDecision(False, "BLOCKED", f"Blocked unsupported URI scheme '{target}'.", "UNSAFE_URI")
             return PermissionDecision(True, "LOW", "Validated system URI", "OPEN_APPLICATION")
 
