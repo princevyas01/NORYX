@@ -52,8 +52,16 @@ if (Test-Path $qwenExe) { $CandidateEntries.Add([pscustomobject]@{ Tag = "QwenSe
 $pocketExe = Join-Path $ProjectRoot "models\tts\pocket-tts\pocket-tts.exe"
 if (Test-Path $pocketExe) { $CandidateEntries.Add([pscustomobject]@{ Tag = "PocketTts"; Path = $pocketExe }) }
 
-$pwNodeExe = Join-Path $ProjectRoot ".venv\Lib\site-packages\playwright\driver\node.exe"
-if (Test-Path $pwNodeExe) { $CandidateEntries.Add([pscustomobject]@{ Tag = "PlaywrightNode"; Path = $pwNodeExe }) }
+$kokoroExe = Join-Path $ProjectRoot "runtime\kokoro\noryx-kokoro-worker.exe"
+if (Test-Path $kokoroExe) { $CandidateEntries.Add([pscustomobject]@{ Tag = "KokoroWorker"; Path = $kokoroExe }) }
+
+$pwNodeInternal = Join-Path $ProjectRoot "_internal\playwright\driver\node.exe"
+$pwNodeVenv = Join-Path $ProjectRoot ".venv\Lib\site-packages\playwright\driver\node.exe"
+if (Test-Path $pwNodeInternal) {
+    $CandidateEntries.Add([pscustomobject]@{ Tag = "PlaywrightNode"; Path = $pwNodeInternal })
+} elseif (Test-Path $pwNodeVenv) {
+    $CandidateEntries.Add([pscustomobject]@{ Tag = "PlaywrightNode"; Path = $pwNodeVenv })
+}
 
 $pwRoot = Join-Path $env:LOCALAPPDATA "ms-playwright"
 if (Test-Path $pwRoot) {
