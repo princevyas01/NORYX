@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ctypes
 import ctypes.wintypes as wt
+import os
 from pathlib import Path
 import threading
 import time
@@ -150,9 +151,15 @@ def _run_bounded(
     return False, TimeoutError("Window operation timed out"), True, False
 
 
-def _read_window_info(hwnd: int, proc_cache: Dict[int, str]) -> Optional[WindowInfo]:
+def _read_window_info(hwnd: int, proc_cache: Dict[int, str], *, exclude_pid: int = 0) -> Optional[WindowInfo]:
     if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
         return None
+    pid_val = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    pid = int(pid_val.value)
+    if exclude_pid and pid == exclude_pid:
+        return None
+
     cls_buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, cls_buf, 256)
     cls_name = cls_buf.value or ""
@@ -169,18 +176,31 @@ def _read_window_info(hwnd: int, proc_cache: Dict[int, str]) -> Optional[WindowI
     if not is_min and (w < 64 or h < 32):
         return None
 
-    tlen = user32.GetWindowTextLengthW(hwnd)
-    if tlen <= 0 and cls_name not in {"CabinetWClass", "ExploreWClass"}:
-        return None
-    txt_buf = ctypes.create_unicode_buffer(max(2, tlen + 2))
-    user32.GetWindowTextW(hwnd, txt_buf, len(txt_buf))
-    title = txt_buf.value or ""
-    if not title.strip():
+    is_hung = bool(user32.IsHungAppWindow(hwnd))
+    title = ""
+    if is_hung:
+        txt_buf = ctypes.create_unicode_buffer(256)
+        res_len = ctypes.c_size_t(0)
+        ok_txt = user32.SendMessageTimeoutW(
+            wt.HWND(hwnd),
+            0x000D,  # WM_GETTEXT
+            wt.WPARAM(len(txt_buf)),
+            ctypes.byref(txt_buf),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            80,
+            ctypes.byref(res_len),
+        )
+        title = txt_buf.value if ok_txt else ""
+    else:
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        if tlen <= 0 and cls_name not in {"CabinetWClass", "ExploreWClass"}:
+            return None
+        txt_buf = ctypes.create_unicode_buffer(max(2, tlen + 2))
+        user32.GetWindowTextW(hwnd, txt_buf, len(txt_buf))
+        title = txt_buf.value or ""
+    if not title.strip() and not is_hung:
         return None
 
-    pid_val = wt.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-    pid = int(pid_val.value)
     pname = proc_cache.get(pid)
     if pname is None:
         try:
@@ -188,6 +208,8 @@ def _read_window_info(hwnd: int, proc_cache: Dict[int, str]) -> Optional[WindowI
         except Exception:
             pname = ""
         proc_cache[pid] = pname
+    if not title.strip() and is_hung:
+        title = pname or f"Hung Window ({hwnd})"
 
     return WindowInfo(
         hwnd=int(hwnd),
@@ -197,7 +219,7 @@ def _read_window_info(hwnd: int, proc_cache: Dict[int, str]) -> Optional[WindowI
         title=title,
         is_minimized=is_min,
         is_maximized=bool(user32.IsZoomed(hwnd)),
-        is_hung=bool(user32.IsHungAppWindow(hwnd)),
+        is_hung=is_hung,
     )
 
 
@@ -231,11 +253,12 @@ class WindowController:
             cb = self._EnumProc(lambda h, _lp: (raw_hwnds.append(int(h)) is None))
             user32.EnumWindows(cb, 0)
             proc_cache: Dict[int, str] = {}
+            excl_pid = os.getpid() if exclude_own else 0
             out: List[WindowInfo] = []
             for h in raw_hwnds:
                 if h in own:
                     continue
-                info = _read_window_info(h, proc_cache)
+                info = _read_window_info(h, proc_cache, exclude_pid=excl_pid)
                 if info is not None:
                     out.append(info)
             return out
