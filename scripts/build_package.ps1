@@ -40,11 +40,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
 
-foreach ($folder in @("config", "scripts", "docs")) {
+foreach ($folder in @("config", "scripts", "docs", "runtime")) {
     $src = Join-Path $ProjectRoot $folder
+    if (-not (Test-Path $src)) { continue }
     $dst = Join-Path $distDir $folder
     if (Test-Path $dst) { Remove-Item -Path $dst -Recurse -Force }
     Copy-Item -Path $src -Destination $dst -Recurse -Force
+}
+
+$srcAud = Join-Path $ProjectRoot "data\voice_audition"
+if (Test-Path $srcAud) {
+    $dstAud = Join-Path $distDir "data\voice_audition"
+    New-Item -ItemType Directory -Force -Path (Split-Path $dstAud) | Out-Null
+    if (Test-Path $dstAud) { Remove-Item -Path $dstAud -Recurse -Force }
+    Copy-Item -Path $srcAud -Destination $dstAud -Recurse -Force
 }
 
 $srcModels = Join-Path $ProjectRoot "models"
