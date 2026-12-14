@@ -102,15 +102,17 @@ class QwenEngine(QObject):
         parent: Optional[QObject] = None,
         *,
         avail_memory_mb_fn: Optional[Callable[[], float]] = None,
+        allow_commit_headroom_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__(parent)
         self._cfg = config
         self._avail_mb_fn = avail_memory_mb_fn or (lambda: psutil.virtual_memory().available / (1024.0 * 1024.0))
+        self._allow_commit_fn = allow_commit_headroom_fn
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._port: int = 0
         self._last_used_mono: float = 0.0
-        self._last_status: str = "Unloaded (on-demand)"
+        self._last_status: str = "Connected (local Qwen3-0.6B ready on demand)" if self.is_available_on_disk else "Model files missing"
         self._last_latency_ms: float = 0.0
 
         self._idle_timer = QTimer(self)
@@ -148,13 +150,21 @@ class QwenEngine(QObject):
 
     def _check_idle_and_memory(self) -> None:
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
+            if self._proc is None:
+                return
+            if self._proc.poll() is not None:
+                code = self._proc.returncode
+                self._proc = None
+                self._port = 0
+                self._last_status = f"Qwen3-0.6B worker exited (code {code}); ready to auto-restart"
+                self.statusChanged.emit(False, self._last_status)
                 return
             idle_s = time.monotonic() - self._last_used_mono
             avail_mb = float(self._avail_mb_fn())
+            commit_ok = bool(self._allow_commit_fn is not None and self._allow_commit_fn())
             if idle_s >= max(30, int(self._cfg.idle_unload_seconds)):
                 self.unload(reason=f"Unloaded after {int(idle_s)}s idle")
-            elif avail_mb < float(self._cfg.safety_reserve_mb) * 0.85:
+            elif avail_mb < float(self._cfg.safety_reserve_mb) * 0.85 and not commit_ok:
                 self.unload(reason=f"Unloaded under memory pressure ({avail_mb:.0f} MB free)")
 
     def _ensure_loaded(self) -> tuple[bool, float, str]:
@@ -170,7 +180,8 @@ class QwenEngine(QObject):
                 return False, 0.0, "missing_model"
 
             avail_mb = float(self._avail_mb_fn())
-            if avail_mb < float(self._cfg.safety_reserve_mb):
+            commit_ok = bool(self._allow_commit_fn is not None and self._allow_commit_fn())
+            if avail_mb < float(self._cfg.safety_reserve_mb) and not commit_ok:
                 msg = (
                     f"Memory reserve protected ({avail_mb:.0f} MB free < "
                     f"{self._cfg.safety_reserve_mb} MB reserve)"
@@ -398,17 +409,34 @@ class QwenEngine(QObject):
         utterance: str,
         app_catalog: List[Dict[str, str]],
         local_ai_catalog: Optional[List[Dict[str, str]]] = None,
+        *,
+        include_system_actions: bool = False,
     ) -> LlmResponse:
-        """Map an ambiguous natural request strictly onto a whitelisted application, local AI, or staged upload."""
-        catalog_lines = "\n".join(f"- {a['id']}: {a['display_name']}" for a in app_catalog)
+        """Map an ambiguous natural request strictly onto whitelisted apps, safe Windows actions, or local AI."""
+        catalog_lines = "\n".join(f"- {a['id']}: {a['display_name']}" for a in app_catalog[:32])
+        sys_actions = (
+            ' | "SET_VOLUME" | "VOLUME_STEP" | "MUTE_AUDIO" | "SET_BRIGHTNESS" | "BRIGHTNESS_STEP" '
+            '| "MEDIA_CONTROL" | "SNAP_WINDOW" | "TAKE_SCREENSHOT" | "SYSTEM_STATUS" | "TIME_DATE" '
+            '| "SWITCH_WINDOW" | "FIND_FILES"'
+            if include_system_actions
+            else ""
+        )
+        sys_hints = (
+            " For volume/brightness actions set target to a number (e.g. '30' or '-15' or '15'); "
+            "for MUTE_AUDIO 'mute'/'unmute'; for MEDIA_CONTROL 'play_pause'/'next'/'prev'; "
+            "for SNAP_WINDOW 'left'/'right'; for SYSTEM_STATUS 'battery'/'all'; for FIND_FILES/SWITCH_WINDOW a short query."
+            if include_system_actions
+            else ""
+        )
         if local_ai_catalog:
             ai_lines = "\n".join(f"- {d['id']}: {d['name']}" for d in local_ai_catalog)
             system_prompt = (
                 "Classify the user request into ONLY valid JSON matching "
-                '{"action": "OPEN_APPLICATION" | "OPEN_LOCAL_AI" | "STAGE_LOCAL_UPLOAD" | "QUESTION" | "UNKNOWN", '
-                '"target": "<exact id or empty>", "file_query": "<short document name/query or empty>"}. '
+                f'{{"action": "OPEN_APPLICATION" | "OPEN_LOCAL_AI" | "STAGE_LOCAL_UPLOAD"{sys_actions} | "QUESTION" | "UNKNOWN", '
+                '"target": "<exact id, number, or short query>", "file_query": "<short document name/query or empty>"}. '
                 "Requests to open, launch, start, switch to, or bring up an app or tool (even phrased politely as 'Can you ...?') "
-                "MUST be OPEN_APPLICATION (never QUESTION); use QUESTION only for explanations or knowledge queries. "
+                "MUST be OPEN_APPLICATION (never QUESTION); use QUESTION only for explanations or knowledge queries."
+                f"{sys_hints} "
                 "Never emit LOCAL_AI_UPLOAD, shell commands, paths, or external URLs. "
                 f"Valid application IDs:\n{catalog_lines}\n"
                 f"Valid local AI IDs:\n{ai_lines}"
@@ -416,14 +444,15 @@ class QwenEngine(QObject):
         else:
             system_prompt = (
                 "Classify the user request into ONLY valid JSON matching "
-                '{"action": "OPEN_APPLICATION" | "QUESTION" | "UNKNOWN", "target": "<exact app_id or empty>"}. '
+                f'{{"action": "OPEN_APPLICATION"{sys_actions} | "QUESTION" | "UNKNOWN", "target": "<exact app_id or value>"}}. '
                 "Requests to open, launch, start, switch to, or bring up an app or tool (even phrased politely as 'Can you ...?') "
-                "MUST be OPEN_APPLICATION (never QUESTION) with its matching app_id; use QUESTION only for explanations or knowledge queries. "
+                "MUST be OPEN_APPLICATION (never QUESTION) with its matching app_id; use QUESTION only for explanations or knowledge queries."
+                f"{sys_hints}\n"
                 f"Valid application IDs:\n{catalog_lines}"
             )
         ok, data, dt, load_ms, err = self._chat_completion(
             [{"role": "system", "content": system_prompt}, {"role": "user", "content": "/no_think " + utterance.strip()}],
-            max_tokens=88,
+            max_tokens=96,
             temperature=0.05,
         )
         if not ok:
@@ -439,7 +468,8 @@ class QwenEngine(QObject):
             return LlmResponse(False, "", False, 0, 0, dt, load_ms=load_ms, unavailable_reason="invalid_json")
 
         action = str(obj.get("action", "")).upper()
-        target = str(obj.get("target", "")).lower().strip()
+        target_raw = str(obj.get("target", "")).strip()
+        target = target_raw.lower()
         file_query = str(obj.get("file_query", "")).strip()
         valid_app_ids = {a["id"].lower() for a in app_catalog}
         app_by_name = {a["display_name"].lower(): a["id"].lower() for a in app_catalog}
@@ -465,4 +495,10 @@ class QwenEngine(QObject):
                 routed_target=file_query,
                 secondary_target=dest,
             )
+        if include_system_actions and action in {
+            "SET_VOLUME", "VOLUME_STEP", "MUTE_AUDIO", "SET_BRIGHTNESS", "BRIGHTNESS_STEP",
+            "MEDIA_CONTROL", "SNAP_WINDOW", "TAKE_SCREENSHOT", "SYSTEM_STATUS", "TIME_DATE",
+            "SWITCH_WINDOW", "FIND_FILES",
+        }:
+            return LlmResponse(True, "", False, 0, 0, dt, load_ms=load_ms, routed_action=action, routed_target=target_raw)
         return LlmResponse(True, "", False, 0, 0, dt, load_ms=load_ms, routed_action=action if action in {"QUESTION", "UNKNOWN"} else "UNKNOWN")
