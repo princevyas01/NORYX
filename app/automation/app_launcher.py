@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import json
 import os
 from pathlib import Path
@@ -31,11 +32,21 @@ _APP_EXPECTED_PROCS: Dict[str, tuple[str, ...]] = {
 }
 
 _BUILTIN_ALIASES: Dict[str, tuple[str, ...]] = {
-    "chrome": ("chrome", "google chrome", "browser", "web browser"),
+    "chrome": (
+        "chrome",
+        "google chrome",
+        "chrom",
+        "crome",
+        "krome",
+        "crhome",
+        "google",
+        "browser",
+        "web browser",
+    ),
     "edge": ("edge", "microsoft edge"),
     "vscode": ("vs code", "vscode", "visual studio code", "vs-code"),
-    "calculator": ("calculator", "calc", "windows calculator"),
-    "explorer": ("file explorer", "explorer", "windows explorer"),
+    "calculator": ("calculator", "calc", "windows calculator", "calci"),
+    "explorer": ("file explorer", "explorer", "windows explorer", "files"),
     "settings": ("settings", "windows settings"),
 }
 
@@ -396,6 +407,21 @@ def match_registered_application(phrase: str, applications: Iterable[Application
         disp = a.display_name.lower()
         if len(clean) >= 3 and (disp == clean or disp.startswith(clean + " ") or (" " + clean) in disp):
             return a
+
+    # Fuzzy match for minor Whisper phonetic typos (e.g. "crome", "calclator")
+    if len(clean) >= 4:
+        alias_map: Dict[str, ApplicationEntry] = {}
+        for app_id, aliases in _BUILTIN_ALIASES.items():
+            target_entry = by_id.get(app_id)
+            if target_entry is not None:
+                for al in aliases:
+                    alias_map[al] = target_entry
+        for a in apps:
+            alias_map.setdefault(a.display_name.lower(), a)
+            alias_map.setdefault(a.id.lower(), a)
+        close = difflib.get_close_matches(clean, list(alias_map.keys()), n=1, cutoff=0.80)
+        if close:
+            return alias_map[close[0]]
     return None
 
 
