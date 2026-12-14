@@ -154,6 +154,8 @@ def validate_loopback_destination(
     try:
         ips = [str(ip) for ip in resolver(host, int(port))]
     except Exception as exc:
+        if host not in {"localhost", "127.0.0.1", "::1"}:
+            return LoopbackCheckResult(False, f"Rejected non-loopback destination host '{host}' (could not resolve to loopback: {exc}).")
         return LoopbackCheckResult(False, f"Could not resolve destination host '{host}': {exc}")
 
     if not ips:
