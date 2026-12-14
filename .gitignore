@@ -1,5 +1,6 @@
 # Python & virtual environment
 .venv/
+.build_venv/
 .toolchain/
 __pycache__/
 *.py[cod]
