@@ -98,13 +98,14 @@ def test_asr_idle_unload_reclaims_memory_and_reloads_cleanly() -> None:
 def test_tts_idle_unload_stops_worker_and_preserves_ack_cache(tmp_path: Path) -> None:
     root = _project_root()
     chunks: list[int] = []
-    # Scoped 1200 MB test floor purely to exercise real worker subprocess alongside open IDEs
+    # Scoped 1200 MB test floor + commit-headroom allowance purely to exercise real worker subprocess alongside open IDEs
     tts = SpeechOutputManager(
         root,
         tmp_path / "voice.json",
         safety_reserve_mb=1200,
         idle_unload_seconds=20,
         stream_factory=lambda ep: _NullOutputStream(ep, chunks),
+        allow_commit_headroom_fn=lambda: True,
     )
     try:
         assert tts.select_voice("pocket:george") is True
