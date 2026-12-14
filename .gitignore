@@ -1,0 +1,35 @@
+# Python & virtual environment
+.venv/
+.toolchain/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Downloaded models & local user profile/runtime data (never commit)
+models/wake/*
+!models/wake/.gitkeep
+models/speaker/*
+!models/speaker/.gitkeep
+models/asr/*
+!models/asr/.gitkeep
+models/tts/*
+!models/tts/.gitkeep
+models/llm/*
+!models/llm/.gitkeep
+
+# Local user data, diagnostics & protected voice profiles
+data/
+logs/
+*.log
+*.dpapi
+*.wav
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

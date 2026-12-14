@@ -1,0 +1,9 @@
+{
+  "policy": {
+    "loopback_only": true,
+    "allowed_hosts": ["127.0.0.1", "localhost", "::1"],
+    "reject_external_redirects": true,
+    "require_on_screen_confirmation": true
+  },
+  "destinations": []
+}

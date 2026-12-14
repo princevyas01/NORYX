@@ -1,0 +1,40 @@
+{
+  "application": {
+    "name": "NORYX",
+    "version": "0.1.0-phase1",
+    "local_only": true,
+    "diagnostic_audio_capture": false
+  },
+  "wake": {
+    "phrase": "Hey Noryx",
+    "threads": 1,
+    "threshold": 0.5
+  },
+  "voice": {
+    "tts_voice": "am_michael",
+    "available_male_voices": [
+      "am_michael",
+      "am_adam",
+      "am_fenrir",
+      "bm_george",
+      "bm_lewis"
+    ],
+    "speed": 1.0,
+    "volume": 0.85
+  },
+  "audio": {
+    "sample_rate_hz": 16000,
+    "channels": 1,
+    "ring_buffer_seconds": 6.0,
+    "hotkey": "Ctrl+Alt+M"
+  },
+  "performance": {
+    "hud_target_fps": 28,
+    "suspend_hud_render_when_hidden": true,
+    "os_safety_reserve_mb": 3072,
+    "llm_idle_unload_seconds": 120
+  },
+  "files": {
+    "permitted_search_roots": []
+  }
+}

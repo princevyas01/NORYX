@@ -1,0 +1,66 @@
+{
+  "applications": [
+    {
+      "id": "chrome",
+      "display_name": "Google Chrome",
+      "candidate_paths": [
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe"
+      ],
+      "which_names": ["chrome"],
+      "args": [],
+      "window_backend": "uia"
+    },
+    {
+      "id": "edge",
+      "display_name": "Microsoft Edge",
+      "candidate_paths": [
+        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"
+      ],
+      "which_names": ["msedge"],
+      "args": [],
+      "window_backend": "uia"
+    },
+    {
+      "id": "vscode",
+      "display_name": "Visual Studio Code",
+      "candidate_paths": [
+        "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+        "C:\\Program Files\\Microsoft VS Code\\Code.exe"
+      ],
+      "which_names": ["code"],
+      "args": [],
+      "window_backend": "uia"
+    },
+    {
+      "id": "calculator",
+      "display_name": "Windows Calculator",
+      "candidate_paths": [
+        "C:\\Windows\\System32\\calc.exe"
+      ],
+      "which_names": ["calc"],
+      "args": [],
+      "window_backend": "uia"
+    },
+    {
+      "id": "explorer",
+      "display_name": "File Explorer",
+      "candidate_paths": [
+        "C:\\Windows\\explorer.exe"
+      ],
+      "which_names": ["explorer"],
+      "args": [],
+      "window_backend": "uia"
+    },
+    {
+      "id": "settings",
+      "display_name": "Windows Settings",
+      "uri_target": "ms-settings:",
+      "candidate_paths": [],
+      "which_names": [],
+      "args": [],
+      "window_backend": "uia"
+    }
+  ]
+}
