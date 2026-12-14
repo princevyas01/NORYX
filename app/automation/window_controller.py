@@ -211,6 +211,17 @@ def _read_window_info(hwnd: int, proc_cache: Dict[int, str], *, exclude_pid: int
     if not title.strip() and is_hung:
         title = pname or f"Hung Window ({hwnd})"
 
+    if exclude_pid:
+        low_p = (pname or "").lower()
+        clean_t = title.strip()
+        if (
+            low_p in {"noryx.exe", "noryx-kokoro-worker.exe", "noryx-llama-server.exe"}
+            or clean_t == "NORYX Holographic Entity"
+            or clean_t.startswith("NORYX \u2014")
+            or clean_t == "NORYX Control Center"
+        ):
+            return None
+
     return WindowInfo(
         hwnd=int(hwnd),
         pid=pid,
@@ -390,12 +401,27 @@ class WindowController:
             if fg != hwnd:
                 cur_tid = kernel32.GetCurrentThreadId()
                 fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-                attached = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+                tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+                attached_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+                attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid and user32.AttachThreadInput(cur_tid, tgt_tid, True))
                 try:
+                    try:
+                        user32.AllowSetForegroundWindow(-1)
+                    except Exception:
+                        pass
                     user32.BringWindowToTop(hwnd)
                     user32.SetForegroundWindow(hwnd)
+                    if int(user32.GetForegroundWindow() or 0) != hwnd:
+                        try:
+                            user32.SwitchToThisWindow(wt.HWND(hwnd), True)
+                        except Exception:
+                            pass
+                        user32.BringWindowToTop(hwnd)
+                        user32.SetForegroundWindow(hwnd)
                 finally:
-                    if attached:
+                    if attached_tgt:
+                        user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                    if attached_fg:
                         user32.AttachThreadInput(cur_tid, fg_tid, False)
             return used
 
