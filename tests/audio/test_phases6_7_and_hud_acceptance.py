@@ -276,10 +276,13 @@ def _probe_hud_and_voice_ui() -> dict[str, object]:
         hud = rt.hud_window
         hwnd = int(hud.winId())
         ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+        holo = ctrl._holo_item  # noqa: SLF001
+        assert holo is not None
         img = hud.grabWindow()
         c_tl = img.pixelColor(2, 2)
         c_tr = img.pixelColor(img.width() - 3, 2)
-        c_ctr = img.pixelColor(img.width() // 2, int(166 * hud.devicePixelRatio()))
+        ctr_y = int(round((holo.height() * 0.5) * hud.devicePixelRatio()))
+        c_ctr = img.pixelColor(img.width() // 2, ctr_y)
         results["has_alpha"] = img.hasAlphaChannel()
         results["corner_tl_alpha"] = c_tl.alpha()
         results["corner_tr_alpha"] = c_tr.alpha()
@@ -287,8 +290,6 @@ def _probe_hud_and_voice_ui() -> dict[str, object]:
         results["layered_style"] = bool(ex_style & 0x00080000)
         results["voice_count"] = len(ctrl.voiceOptions)
 
-        holo = ctrl._holo_item  # noqa: SLF001
-        assert holo is not None
         ctrl.previewVisualState(AssistantState.INTERPRETING_COMMAND.value, SubActivity.NONE.value)
         QTimer.singleShot(250, lambda: _check_thinking(holo))
 
