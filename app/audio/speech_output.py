@@ -96,11 +96,34 @@ KOKORO_VOICE_DEFS = (
 )
 
 
-def _find_kokoro_runtime_python(project_root: Path) -> Optional[Path]:
+def _find_kokoro_worker_script(project_root: Path) -> Optional[Path]:
+    from app.core.paths import get_resource_root
+
+    base = project_root.resolve()
     candidates = [
-        project_root / "models" / "tts" / "kokoro_venv" / "Scripts" / "python.exe",
-        project_root.parent / "tts_eval" / "kokoro_venv" / "Scripts" / "python.exe",
-        project_root.parent.parent.parent / "tts_eval" / "kokoro_venv" / "Scripts" / "python.exe",
+        get_resource_root() / "app" / "audio" / "kokoro_worker.py",
+        base / "app" / "audio" / "kokoro_worker.py",
+        Path(__file__).resolve().parent / "kokoro_worker.py",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _find_kokoro_runtime_python(project_root: Path) -> Optional[Path]:
+    from app.core.paths import get_resource_root
+
+    base = project_root.resolve()
+    res_parent = get_resource_root().resolve().parent
+    candidates = [
+        base / "runtime" / "kokoro" / "noryx-kokoro-worker.exe",
+        base / "runtime" / "kokoro" / "python.exe",
+        res_parent / "runtime" / "kokoro" / "noryx-kokoro-worker.exe",
+        res_parent / "runtime" / "kokoro" / "python.exe",
+        base / "models" / "tts" / "kokoro_venv" / "Scripts" / "python.exe",
+        base.parent / "tts_eval" / "kokoro_venv" / "Scripts" / "python.exe",
+        base.parent.parent.parent / "tts_eval" / "kokoro_venv" / "Scripts" / "python.exe",
     ]
     for p in candidates:
         if p.is_file():
@@ -137,8 +160,8 @@ def discover_available_voices(project_root: Path) -> List[VoiceCandidate]:
     kok_model = kokoro_dir / "kokoro-v1.0.fp16.onnx"
     kok_voices = kokoro_dir / "voices-v1.0.bin"
     kok_py = _find_kokoro_runtime_python(project_root)
-    kok_worker = project_root / "app" / "audio" / "kokoro_worker.py"
-    if kok_model.is_file() and kok_voices.is_file() and kok_py is not None and kok_worker.is_file():
+    kok_worker = _find_kokoro_worker_script(project_root)
+    if kok_model.is_file() and kok_voices.is_file() and kok_py is not None and kok_worker is not None:
         try:
             with zipfile.ZipFile(kok_voices, "r") as zf:
                 entries = set(zf.namelist())
@@ -378,12 +401,15 @@ class _KokoroBackend:
             proc = subprocess.Popen(
                 [
                     str(self._py),
+                    "-E",
+                    "-s",
                     "-u",
                     str(self._script),
                     "--model", str(self._model),
                     "--voices", str(self._voices),
                     "--threads", "2",
                 ],
+                cwd=str(self._py.parent),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -457,6 +483,7 @@ class SpeechOutputManager(QObject):
         safety_reserve_mb: int = 3072,
         idle_unload_seconds: int = 90,
         avail_memory_mb_fn: Optional[Callable[[], float]] = None,
+        allow_commit_headroom_fn: Optional[Callable[[], bool]] = None,
         stream_factory: Optional[Callable[[OutputEndpointSpec], Any]] = None,
     ) -> None:
         super().__init__(parent)
@@ -466,6 +493,7 @@ class SpeechOutputManager(QObject):
         self._idle_unload_seconds = max(15, int(idle_unload_seconds))
         self._last_used_mono = 0.0
         self._avail_mb_fn = avail_memory_mb_fn or (lambda: psutil.virtual_memory().available / (1024.0 * 1024.0))
+        self._allow_commit_fn = allow_commit_headroom_fn
         self._stream_factory = stream_factory
 
         self._voices: List[VoiceCandidate] = discover_available_voices(project_root)
@@ -507,7 +535,7 @@ class SpeechOutputManager(QObject):
         if not self._settings_path.is_file():
             return
         try:
-            data = json.loads(self._settings_path.read_text(encoding="utf-8"))
+            data = json.loads(self._settings_path.read_text(encoding="utf-8-sig"))
         except Exception:
             return
         saved_key = str(data.get("selected_voice_key", ""))
@@ -659,7 +687,9 @@ class SpeechOutputManager(QObject):
                 return False
             idle_s = time.monotonic() - self._last_used_mono
         if idle_s >= float(self._idle_unload_seconds) or (
-            avail_memory_mb is not None and float(avail_memory_mb) < float(self._reserve_mb) * 0.85
+            avail_memory_mb is not None
+            and float(avail_memory_mb) < float(self._reserve_mb) * 0.85
+            and not (self._allow_commit_fn is not None and self._allow_commit_fn())
         ):
             self._unload_backends()
             self.settingsChanged.emit()
@@ -674,7 +704,8 @@ class SpeechOutputManager(QObject):
                 self._pocket = _PocketBackend(self._root / "models" / "tts" / "pocket-tts", cand.voice_id)
             if not self._pocket.is_running or self._pocket.voice_id != cand.voice_id:
                 avail = float(self._avail_mb_fn())
-                if not self._pocket.is_running and avail < float(self._reserve_mb):
+                commit_ok = bool(self._allow_commit_fn is not None and self._allow_commit_fn())
+                if not self._pocket.is_running and avail < float(self._reserve_mb) and not commit_ok:
                     return False, f"Available RAM ({avail:.0f} MB) is below the {self._reserve_mb} MB reserve"
                 if not self._pocket.ensure_started(cand.voice_id):
                     return False, "Failed to start Pocket TTS worker"
@@ -685,13 +716,10 @@ class SpeechOutputManager(QObject):
         if self._pocket is not None and self._pocket.is_running:
             self._pocket.stop()
         if self._kokoro is None:
-            from app.core.paths import get_resource_root
-
             py = _find_kokoro_runtime_python(self._root)
-            if py is None:
+            worker_script = _find_kokoro_worker_script(self._root)
+            if py is None or worker_script is None:
                 return False, "Kokoro runtime missing"
-            bundled_worker = get_resource_root() / "app" / "audio" / "kokoro_worker.py"
-            worker_script = bundled_worker if bundled_worker.is_file() else (self._root / "app" / "audio" / "kokoro_worker.py")
             self._kokoro = _KokoroBackend(
                 py,
                 worker_script,
@@ -700,7 +728,8 @@ class SpeechOutputManager(QObject):
             )
         if not self._kokoro.is_running:
             avail = float(self._avail_mb_fn())
-            if avail < float(self._reserve_mb):
+            commit_ok = bool(self._allow_commit_fn is not None and self._allow_commit_fn())
+            if avail < float(self._reserve_mb) and not commit_ok:
                 return False, f"Available RAM ({avail:.0f} MB) is below the {self._reserve_mb} MB reserve"
             if not self._kokoro.ensure_started():
                 return False, "Failed to start Kokoro worker"
@@ -912,10 +941,10 @@ class SpeechOutputManager(QObject):
         prod.join(timeout=1.5)
         if synth_err and not self._stop_event.is_set():
             self.speechError.emit(synth_err[0])
-
-        self._last_ttfa_ms = round(first_ttfa or 0.0, 1)
-        self._last_synth_ms = round(total_synth_ms, 1)
-        self.metricsMeasured.emit(self._last_ttfa_ms, self._last_synth_ms)
+        elif first_ttfa is not None and not self._stop_event.is_set():
+            self._last_ttfa_ms = round(first_ttfa, 1)
+            self._last_synth_ms = round(total_synth_ms, 1)
+            self.metricsMeasured.emit(self._last_ttfa_ms, self._last_synth_ms)
         with self._lock:
             self._playback_state = "idle"
             self._active_detail = "Ready"
