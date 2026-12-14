@@ -11,8 +11,8 @@
     "keywords_file": "config/hey_noryx_keywords.txt",
     "use_int8": true,
     "threads": 1,
-    "keywords_score": 1.2,
-    "threshold": 0.22,
+    "keywords_score": 1.4,
+    "threshold": 0.17,
     "cooldown_seconds": 1.8,
     "hold_state_ms": 1200
   },
