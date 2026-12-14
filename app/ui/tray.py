@@ -26,13 +26,13 @@ class TrayController:
         self._on_exit = on_exit
 
         self._tray = QSystemTrayIcon(QIcon(str(icon_path)))
-        self._tray.setToolTip("NORYX — Local Desktop Operator (Phase 1 Shell)")
+        self._tray.setToolTip("NORYX — Local Desktop Operator (Phase 2 Audio)")
 
         self._menu = QMenu()
         self._act_cc = QAction("Show / Hide Control Center", self._menu)
         self._act_hud = QAction("Show / Hide Floating HUD", self._menu)
         self._act_pause = QAction("Pause / Resume", self._menu)
-        self._act_mute = QAction("Mute / Unmute Microphone State", self._menu)
+        self._act_mute = QAction("Mute NORYX Mic (Ctrl+Alt+M)", self._menu)
         self._act_exit = QAction("Exit NORYX", self._menu)
 
         self._act_cc.triggered.connect(self._on_toggle_cc)
@@ -67,6 +67,8 @@ class TrayController:
 
     def _sync_labels(self) -> None:
         st = self._controller.currentState
-        self._tray.setToolTip(f"NORYX [{st}] — Local Only")
+        self._tray.setToolTip(f"NORYX [{st}] — Local Only (Phase 2)")
         self._act_pause.setText("Resume from Pause" if self._controller.paused else "Pause Listening")
-        self._act_mute.setText("Unmute Microphone State" if self._controller.micMuted else "Mute Microphone State")
+        self._act_mute.setText(
+            "Resume NORYX Mic (Ctrl+Alt+M)" if self._controller.micMuted else "Mute NORYX Mic (Ctrl+Alt+M)"
+        )

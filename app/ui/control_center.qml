@@ -199,7 +199,7 @@ Window {
                     }
 
                     StatusPill {
-                        text: "PHASE 1 SHELL"
+                        text: "PHASE 2 AUDIO"
                         tone: "amber"
                     }
 
@@ -295,7 +295,13 @@ Window {
                                 onClicked: noryx.togglePause()
                             }
                             NoryxButton {
-                                text: noryx.micMuted ? "Unmute Mic State" : "Mute Mic State"
+                                text: noryx.activeListeningMode ? "Standby (IDLE)" : "Live Mic HUD (LISTENING)"
+                                primary: noryx.activeListeningMode
+                                enabledButton: !noryx.micMuted && noryx.micCapturing
+                                onClicked: noryx.toggleListeningMode()
+                            }
+                            NoryxButton {
+                                text: noryx.micMuted ? "Resume NORYX Mic" : "Mute NORYX Mic"
                                 danger: noryx.micMuted
                                 onClicked: noryx.toggleMute()
                             }
@@ -341,10 +347,20 @@ Window {
                                 note: noryx.stateReason
                             }
                             MetricRow {
-                                label: "Microphone Capture"
-                                value: "NOT ACTIVE (Phase 2)"
-                                valueColor: "#8F9BAD"
-                                note: "Hardware WASAPI stream attaches in Phase 2"
+                                label: "NORYX Microphone Capture (WASAPI)"
+                                value: noryx.micMuted
+                                       ? "STOPPED (Stream Closed · Buffer Cleared)"
+                                       : (noryx.micCapturing
+                                          ? ("ACTIVE (16 kHz Mono · " + noryx.activeDeviceName + ")")
+                                          : ("UNAVAILABLE (" + (noryx.lastAudioError !== "" ? noryx.lastAudioError : "No stream") + ")"))
+                                valueColor: noryx.micMuted ? "#DF7D6C" : (noryx.micCapturing ? "#75C694" : "#DF7D6C")
+                                note: "NORYX-only capture control. Windows OS Global Mic Privacy: " + noryx.windowsMicPrivacy
+                            }
+                            MetricRow {
+                                label: "Global Microphone Shortcut"
+                                value: noryx.hotkeyRegistered ? "Ctrl + Alt + M (Active)" : "Ctrl + Alt + M (Unavailable)"
+                                valueColor: noryx.hotkeyRegistered ? "#75C694" : "#DF7D6C"
+                                note: noryx.hotkeyStatus
                             }
                             MetricRow {
                                 label: "Wake-Word Monitor (\"Hey Noryx\")"
@@ -398,11 +414,173 @@ Window {
                         Text {
                             Layout.leftMargin: 24
                             Layout.rightMargin: 24
-                            text: "Voice hardware, wake-word monitoring, speaker enrollment, and TTS synthesis are gated across Phases 2 through 7. Controls below show configured defaults and honest phase availability."
+                            text: "Phase 2 shared Windows WASAPI 16 kHz mono capture pipeline with a fixed in-memory ring buffer (zero disk recording). Muting NORYX closes only NORYX's own capture stream and discards buffered audio; Windows global microphone privacy settings for other applications are never modified."
                             color: "#8E99AA"
                             font.pixelSize: 13
                             wrapMode: Text.WordWrap
                             Layout.fillWidth: true
+                        }
+
+                        // Microphone Control Buttons
+                        RowLayout {
+                            Layout.leftMargin: 24
+                            Layout.rightMargin: 24
+                            spacing: 10
+                            NoryxButton {
+                                text: noryx.micMuted ? "Resume NORYX Mic (Ctrl+Alt+M)" : "Mute NORYX Mic (Ctrl+Alt+M)"
+                                danger: noryx.micMuted
+                                onClicked: noryx.toggleMute()
+                            }
+                            NoryxButton {
+                                text: noryx.activeListeningMode ? "Exit Live HUD Reactivity" : "Test Live Mic on HUD"
+                                primary: noryx.activeListeningMode
+                                enabledButton: !noryx.micMuted && noryx.micCapturing
+                                onClicked: noryx.toggleListeningMode()
+                            }
+                            NoryxButton {
+                                text: "Refresh WASAPI Devices"
+                                onClicked: noryx.refreshAudioDevices()
+                            }
+                        }
+
+                        // Live Input-Level Meter (Real 16 kHz Pipeline RMS / dBFS)
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 24
+                            Layout.rightMargin: 24
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: "LIVE MICROPHONE INPUT LEVEL (16 KHZ MONO)"
+                                    color: "#6C7788"
+                                    font.family: "Consolas"
+                                    font.pixelSize: 11
+                                    font.letterSpacing: 1.0
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    text: noryx.micCapturing
+                                          ? (noryx.micDbfs.toFixed(1) + " dBFS  |  RMS " + noryx.micRms.toFixed(4))
+                                          : (noryx.micMuted ? "NORYX STREAM STOPPED (0.0 RMS)" : "CAPTURE INACTIVE")
+                                    color: noryx.micCapturing ? "#F5B84B" : "#DF7D6C"
+                                    font.family: "Consolas"
+                                    font.pixelSize: 11
+                                    font.weight: Font.Bold
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 14
+                                color: "#0B1018"
+                                border.width: 1
+                                border.color: "#1E2634"
+                                radius: 2
+                                clip: true
+
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    anchors.margins: 2
+                                    width: Math.max(0, Math.min(parent.width - 4, (parent.width - 4) * (noryx.micCapturing ? noryx.micEnergyLevel : 0.0)))
+                                    radius: 1
+                                    color: noryx.micCapturing
+                                           ? (noryx.micEnergyLevel > 0.72 ? "#F7CB6B" : "#E59A24")
+                                           : "#5A332E"
+                                    Behavior on width {
+                                        NumberAnimation { duration: 45 }
+                                    }
+                                }
+                            }
+                        }
+
+                        // WASAPI Input Device Discovery & Selection
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 24
+                            Layout.rightMargin: 24
+                            spacing: 6
+
+                            Text {
+                                text: "WASAPI INPUT DEVICES (" + noryx.audioDeviceItems.length + " DETECTED)"
+                                color: "#6C7788"
+                                font.family: "Consolas"
+                                font.pixelSize: 11
+                                font.letterSpacing: 1.0
+                            }
+
+                            Text {
+                                visible: noryx.audioDeviceItems.length === 0
+                                text: "No active Windows WASAPI microphone input devices detected."
+                                color: "#DF7D6C"
+                                font.pixelSize: 12
+                            }
+
+                            Repeater {
+                                model: noryx.audioDeviceItems
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    readonly property bool isSelected: modelData.index === noryx.activeDeviceIndex
+                                    Layout.fillWidth: true
+                                    height: 44
+                                    color: isSelected ? "#141D2B" : (devMouse.containsMouse ? "#111722" : "#0C1017")
+                                    border.width: 1
+                                    border.color: isSelected ? "#C6831E" : "#1C2432"
+                                    radius: 3
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12
+                                        anchors.rightMargin: 12
+                                        spacing: 10
+
+                                        Rectangle {
+                                            width: 8
+                                            height: 8
+                                            radius: 4
+                                            color: isSelected ? "#F5B84B" : "#3A4557"
+                                        }
+
+                                        Text {
+                                            text: modelData.name
+                                            color: isSelected ? "#F4F7FB" : "#B8C2D1"
+                                            font.family: "Segoe UI"
+                                            font.pixelSize: 12
+                                            font.weight: isSelected ? Font.DemiBold : Font.Normal
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+
+                                        Text {
+                                            text: Math.round(modelData.default_samplerate) + " Hz · " + modelData.max_input_channels + " ch"
+                                            color: "#7E8B9E"
+                                            font.family: "Consolas"
+                                            font.pixelSize: 11
+                                        }
+
+                                        Text {
+                                            text: isSelected
+                                                  ? (noryx.micCapturing ? "[ACTIVE]" : "[SELECTED]")
+                                                  : (modelData.is_default ? "[DEFAULT]" : "[SELECT]")
+                                            color: isSelected ? "#F5B84B" : "#6C7788"
+                                            font.family: "Consolas"
+                                            font.pixelSize: 11
+                                            font.weight: isSelected ? Font.Bold : Font.Normal
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: devMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: noryx.selectAudioDevice(modelData.index)
+                                    }
+                                }
+                            }
                         }
 
                         ColumnLayout {
@@ -413,16 +591,34 @@ Window {
 
                             Rectangle { Layout.fillWidth: true; height: 1; color: "#1E2634" }
                             MetricRow {
-                                label: "Microphone Input Device"
-                                value: "Unavailable (Phase 2)"
-                                valueColor: "#8F9BAD"
-                                note: "WASAPI device discovery and live RMS meter unlock in Phase 2"
+                                label: "NORYX Audio Stream"
+                                value: noryx.micMuted
+                                       ? "Stopped (Device Released)"
+                                       : (noryx.micCapturing
+                                          ? (noryx.activeDeviceName + " (" + noryx.activeNativeSampleRate + " Hz -> 16000 Hz Mono)")
+                                          : ("Stopped / Error: " + (noryx.lastAudioError !== "" ? noryx.lastAudioError : "No device")))
+                                valueColor: noryx.micMuted ? "#DF7D6C" : (noryx.micCapturing ? "#75C694" : "#DF7D6C")
+                                note: "Single shared PortAudio/WASAPI capture stream; never opens duplicate streams"
+                            }
+                            MetricRow {
+                                label: "Windows Global Microphone Privacy"
+                                value: noryx.windowsMicPrivacy
+                                valueColor: "#B4BECC"
+                                note: "OS-wide Windows ConsentStore setting. NORYX mute disables only NORYX capture, never other apps."
+                            }
+                            MetricRow {
+                                label: "In-Memory Ring Buffer"
+                                value: noryx.micCapturing
+                                       ? (noryx.audioBufferKb.toFixed(1) + " KB fixed · " + noryx.audioBufferedSeconds.toFixed(2) + " s buffered")
+                                       : "0.00 s buffered (Cleared · Fixed RAM: " + noryx.audioBufferKb.toFixed(1) + " KB)"
+                                valueColor: "#E6ECF4"
+                                note: "Zero disk writes; old samples overwrite cleanly and buffer zeros immediately on mute"
                             }
                             MetricRow {
                                 label: "Global Microphone Shortcut"
-                                value: "Ctrl + Alt + M (Phase 2)"
-                                valueColor: "#8F9BAD"
-                                note: "Win32 RegisterHotKey registration unlocks in Phase 2"
+                                value: noryx.hotkeyRegistered ? "Ctrl + Alt + M (Registered)" : "Ctrl + Alt + M (Registration Failed)"
+                                valueColor: noryx.hotkeyRegistered ? "#75C694" : "#DF7D6C"
+                                note: noryx.hotkeyStatus
                             }
                             MetricRow {
                                 label: "Configured Wake Phrase"
@@ -448,7 +644,6 @@ Window {
                         RowLayout {
                             Layout.leftMargin: 24
                             spacing: 10
-                            NoryxButton { text: "Test Microphone (Phase 2)"; enabledButton: false }
                             NoryxButton { text: "Enroll Owner Voice (Phase 4)"; enabledButton: false }
                             NoryxButton { text: "Preview Male Voice (Phase 7)"; enabledButton: false }
                         }
@@ -703,6 +898,7 @@ Window {
                             MetricRow {
                                 label: "NORYX Private Bytes"
                                 value: noryx.procPrivateMb.toFixed(1) + " MB"
+                                note: "Private committed memory (RAM/pagefile-backed), distinct from resident Working Set"
                             }
                             MetricRow {
                                 label: "NORYX CPU Utilization (System-wide)"
@@ -721,6 +917,12 @@ Window {
                                 label: "OS Memory Safety Reserve (3.0 GB)"
                                 value: noryx.safetyReserveOk ? "HEALTHY (>= 3.0 GB free)" : "LOW MEMORY PRESSURE"
                                 valueColor: noryx.safetyReserveOk ? "#75C694" : "#DF7D6C"
+                            }
+                            MetricRow {
+                                label: "Audio Ring Buffer (In-Memory)"
+                                value: noryx.audioBufferKb.toFixed(1) + " KB fixed (" + noryx.audioBufferedSeconds.toFixed(2) + " s active)"
+                                valueColor: noryx.micCapturing ? "#75C694" : "#8F9BAD"
+                                note: "16 kHz mono float32 circular buffer; discarded immediately on mute"
                             }
                             MetricRow {
                                 label: "Model Residency"

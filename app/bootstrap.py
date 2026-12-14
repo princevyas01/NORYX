@@ -1,19 +1,22 @@
-"""Application bootstrap wiring Core, Diagnostics, Qt Quick UI, and Tray."""
+"""Application bootstrap wiring Core, Audio, Diagnostics, Qt Quick UI, and Tray."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Optional
 
-from PySide6.QtCore import QObject, QUrl
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication
 
+from app.audio.audio_buffer import BoundedRingBuffer
+from app.audio.capture import SharedAudioCapture
+from app.audio.device_manager import AudioDeviceManager
+from app.audio.hotkey import GlobalHotkeyManager
 from app.core.configuration import ConfigManager
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine
@@ -33,23 +36,37 @@ class NoryxRuntime:
     tray: TrayController
     control_window: QQuickWindow
     hud_window: QQuickWindow
+    hotkey_manager: GlobalHotkeyManager
+    audio_capture: SharedAudioCapture
 
 
-def create_runtime(argv: list[str] | None = None, *, enable_tray: bool = True) -> NoryxRuntime:
-    """Create and wire the full Phase 1 NORYX PySide6 runtime."""
+def create_runtime(
+    argv: list[str] | None = None,
+    *,
+    enable_tray: bool = True,
+    enable_audio: bool = True,
+    enable_hotkey: bool = True,
+) -> NoryxRuntime:
+    """Create and wire the full NORYX PySide6 runtime."""
     os.environ.setdefault("QSG_RHI_BACKEND", os.environ.get("NORYX_RHI_BACKEND", "d3d11"))
     os.environ.setdefault("QSG_RENDER_LOOP", "basic")
-    QQuickStyle.setStyle("Basic")
 
     project_root = Path(__file__).resolve().parents[1]
     config = ConfigManager(project_root)
-    reserve_mb = int(config.defaults.get("performance", {}).get("os_safety_reserve_mb", 3072))
+    perf_cfg = config.defaults.get("performance", {})
+    audio_cfg = config.defaults.get("audio", {})
+    reserve_mb = int(perf_cfg.get("os_safety_reserve_mb", 3072))
 
-    app = QApplication(argv or [])
-    app.setApplicationName("NORYX")
-    app.setOrganizationName("NORYX Local")
-    app.setQuitOnLastWindowClosed(False)
-    app.setFont(QFont("Segoe UI", 10))
+    existing_app = QApplication.instance()
+    if existing_app is None:
+        QQuickStyle.setStyle("Basic")
+        app = QApplication(argv or [])
+        app.setApplicationName("NORYX")
+        app.setOrganizationName("NORYX Local")
+        app.setQuitOnLastWindowClosed(False)
+        app.setFont(QFont("Segoe UI", 10))
+    else:
+        app = existing_app
 
     icon_ico = project_root / "assets" / "icons" / "noryx.ico"
     icon_png = project_root / "assets" / "icons" / "noryx_tray.png"
@@ -64,6 +81,17 @@ def create_runtime(argv: list[str] | None = None, *, enable_tray: bool = True) -
     metrics = MetricsCollector(safety_reserve_mb=reserve_mb)
     logger = DiagnosticLogger(log_dir=project_root / "logs")
 
+    device_manager = AudioDeviceManager()
+    ring_buffer = BoundedRingBuffer(
+        sample_rate=int(audio_cfg.get("sample_rate_hz", 16000)),
+        capacity_seconds=float(audio_cfg.get("ring_buffer_seconds", 6.0)),
+    )
+    audio_capture = SharedAudioCapture(
+        device_manager=device_manager,
+        ring_buffer=ring_buffer,
+        target_samplerate=int(audio_cfg.get("sample_rate_hz", 16000)),
+    )
+
     controller = NoryxController(
         config=config,
         state_machine=state_machine,
@@ -71,6 +99,8 @@ def create_runtime(argv: list[str] | None = None, *, enable_tray: bool = True) -
         task_manager=task_manager,
         metrics=metrics,
         logger=logger,
+        device_manager=device_manager,
+        audio_capture=audio_capture,
     )
 
     engine = QQmlApplicationEngine()
@@ -97,6 +127,12 @@ def create_runtime(argv: list[str] | None = None, *, enable_tray: bool = True) -
     controller.hudVisibilityChanged.connect(
         lambda: hud_win.setVisible(controller.hudVisible)
     )
+
+    hotkey_mgr = GlobalHotkeyManager(app=app, hwnd=int(control_win.winId()))
+    if enable_hotkey:
+        controller.attach_hotkey(hotkey_mgr)
+    if enable_audio:
+        controller.initialize_audio()
 
     def toggle_control_center() -> None:
         if control_win.isVisible():
@@ -135,4 +171,6 @@ def create_runtime(argv: list[str] | None = None, *, enable_tray: bool = True) -
         tray=tray,
         control_window=control_win,
         hud_window=hud_win,
+        hotkey_manager=hotkey_mgr,
+        audio_capture=audio_capture,
     )

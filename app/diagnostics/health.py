@@ -15,7 +15,25 @@ class ComponentStatus:
 
 
 def collect_phase1_health(hud_visible: bool) -> List[ComponentStatus]:
-    """Return real Phase 1 module readiness without fabricating future phases."""
+    """Return Phase 1 readiness (retained for unit test compatibility)."""
+    return collect_runtime_health(
+        hud_visible=hud_visible,
+        mic_active=False,
+        mic_detail="Not implemented yet",
+        hotkey_registered=False,
+        hotkey_detail="Not implemented yet",
+    )
+
+
+def collect_runtime_health(
+    *,
+    hud_visible: bool,
+    mic_active: bool = False,
+    mic_detail: str = "Stopped",
+    hotkey_registered: bool = False,
+    hotkey_detail: str = "Not registered",
+) -> List[ComponentStatus]:
+    """Return real module readiness without fabricating unimplemented phases."""
     return [
         ComponentStatus("Desktop Shell (PySide6)", True, "Phase 1", "Active"),
         ComponentStatus(
@@ -26,7 +44,8 @@ def collect_phase1_health(hud_visible: bool) -> List[ComponentStatus]:
         ),
         ComponentStatus("State Machine & Event Bus", True, "Phase 1", "Active"),
         ComponentStatus("Resource Metrics (psutil)", True, "Phase 1", "Active"),
-        ComponentStatus("Microphone Capture (WASAPI)", False, "Phase 2", "Not implemented yet"),
+        ComponentStatus("Microphone Capture (WASAPI)", mic_active, "Phase 2", mic_detail),
+        ComponentStatus("Global Hotkey (Ctrl+Alt+M)", hotkey_registered, "Phase 2", hotkey_detail),
         ComponentStatus("Wake-Word Detector (KWS)", False, "Phase 3", "Not implemented yet"),
         ComponentStatus("Owner Voice Verification", False, "Phase 4", "Not enrolled / Phase 4"),
         ComponentStatus("Streaming ASR (Zipformer)", False, "Phase 5", "Not loaded / Phase 5"),

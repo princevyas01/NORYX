@@ -1,30 +1,35 @@
-"""QML-facing application controller bridging Core, Diagnostics, and UI."""
+"""QML-facing application controller bridging Core, Audio, Diagnostics, and UI."""
 
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
+from app.audio.capture import SharedAudioCapture
+from app.audio.device_manager import AudioDeviceInfo, AudioDeviceManager, read_windows_mic_privacy_status
+from app.audio.hotkey import GlobalHotkeyManager
 from app.core.configuration import ConfigManager
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine, SubActivity
 from app.core.task_manager import TaskManager
-from app.diagnostics.health import collect_phase1_health
+from app.diagnostics.health import collect_runtime_health
 from app.diagnostics.logging import DiagnosticLogger
 from app.diagnostics.metrics import MetricsCollector
 from app.ui.holo_entity import HoloEntityItem
 
 
 class NoryxController(QObject):
-    """Exposes real application state, configuration, metrics, and controls to QML."""
+    """Exposes real application state, audio pipeline, metrics, and controls to QML."""
 
     stateInfoChanged = Signal()
     metricsChanged = Signal()
     hudVisibilityChanged = Signal()
     applicationsChanged = Signal()
     logsChanged = Signal()
+    audioInfoChanged = Signal()
+    audioLevelChanged = Signal()
     controlCenterRequested = Signal()
     shutdownRequested = Signal()
 
@@ -36,6 +41,8 @@ class NoryxController(QObject):
         task_manager: TaskManager,
         metrics: MetricsCollector,
         logger: DiagnosticLogger,
+        device_manager: Optional[AudioDeviceManager] = None,
+        audio_capture: Optional[SharedAudioCapture] = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -45,21 +52,42 @@ class NoryxController(QObject):
         self._tasks = task_manager
         self._metrics = metrics
         self._logger = logger
+        self._device_manager = device_manager
+        self._capture = audio_capture
+        self._hotkey: Optional[GlobalHotkeyManager] = None
 
         self._holo_item: HoloEntityItem | None = None
         self._hud_visible = True
-        self._control_center_visible = True
         self._preview_signal_level = 0.65
+
+        # Live measured audio state
+        self._audio_devices: List[AudioDeviceInfo] = []
+        self._mic_capturing = False
+        self._active_device_name = "Not started"
+        self._active_device_index = -1
+        self._active_native_rate = 0
+        self._mic_energy = 0.0
+        self._mic_rms = 0.0
+        self._mic_dbfs = -60.0
+        self._last_audio_error = ""
+        self._windows_mic_privacy = read_windows_mic_privacy_status()
+        self._hotkey_registered = False
+        self._hotkey_status = "Pending registration"
 
         self._snapshot = self._metrics.snapshot()
         self._sm.stateChanged.connect(self._on_state_changed)
+
+        if self._capture is not None:
+            self._capture.energyUpdated.connect(self._on_audio_energy)
+            self._capture.captureStateChanged.connect(self._on_capture_state_changed)
+            self._capture.deviceError.connect(self._on_audio_error)
 
         self._metrics_timer = QTimer(self)
         self._metrics_timer.setInterval(1000)
         self._metrics_timer.timeout.connect(self._refresh_metrics)
         self._metrics_timer.start()
 
-        self._log("INFO", "Shell", "Phase 1 desktop shell initialized (voice pipeline pending Phases 2-7)")
+        self._log("INFO", "Shell", "NORYX initialized (Phase 2 audio foundation attached)")
 
     def attach_holo_item(self, item: HoloEntityItem | None) -> None:
         self._holo_item = item
@@ -72,17 +100,74 @@ class NoryxController(QObject):
             self._holo_item.renderingActive = self._hud_visible
             self._metrics.set_hud_rendering_active(self._hud_visible)
 
+    def attach_hotkey(self, hotkey: GlobalHotkeyManager) -> None:
+        self._hotkey = hotkey
+        self._hotkey.triggered.connect(self.toggleMute)
+        self._hotkey.registrationChanged.connect(self._on_hotkey_status)
+        self._hotkey.register()
+
+    def initialize_audio(self) -> None:
+        """Enumerate WASAPI devices and open the single shared capture stream."""
+        self.refreshAudioDevices(refresh_portaudio=False)
+        if self._capture is None:
+            return
+        if self._capture.start():
+            self._sm.transition(AssistantState.IDLE, "WASAPI microphone capture active (standby)")
+            self._log(
+                "INFO",
+                "Audio",
+                f"Started 16 kHz mono pipeline from '{self._active_device_name}' ({self._active_native_rate} Hz native)",
+            )
+        else:
+            self._sm.transition(AssistantState.MICROPHONE_OFF, "Microphone unavailable on startup")
+
     def _log(self, level: str, component: str, message: str) -> None:
         rec = self._logger.log(level, component, message)
         self._bus.diagnosticLogAdded.emit(rec.level, rec.component, rec.message, rec.timestamp)
         self.logsChanged.emit()
+
+    @Slot(bool, str)
+    def _on_hotkey_status(self, ok: bool, detail: str) -> None:
+        self._hotkey_registered = ok
+        self._hotkey_status = detail
+        self._log("INFO" if ok else "WARNING", "Hotkey", detail)
+        self.audioInfoChanged.emit()
+
+    @Slot(float, float, float)
+    def _on_audio_energy(self, ui_level: float, raw_rms: float, dbfs: float) -> None:
+        self._mic_energy = ui_level
+        self._mic_rms = raw_rms
+        self._mic_dbfs = dbfs
+        self._bus.audioEnergyChanged.emit(ui_level)
+
+        if self._holo_item is not None and not self._sm.is_preview_active:
+            if self._sm.current_state in {AssistantState.LISTENING, AssistantState.CAPTURING_COMMAND}:
+                self._holo_item.setAudioEnergy(ui_level)
+        self.audioLevelChanged.emit()
+
+    @Slot(bool, str, int, int)
+    def _on_capture_state_changed(self, active: bool, device_name: str, native_sr: int, dev_idx: int) -> None:
+        self._mic_capturing = active
+        self._active_device_name = device_name
+        self._active_native_rate = native_sr
+        if dev_idx >= 0:
+            self._active_device_index = dev_idx
+        self.audioInfoChanged.emit()
+
+    @Slot(str)
+    def _on_audio_error(self, reason: str) -> None:
+        self._last_audio_error = reason
+        self._log("ERROR", "Audio", reason)
+        if self._sm.current_state != AssistantState.MICROPHONE_OFF:
+            self._sm.transition(AssistantState.MICROPHONE_OFF, reason)
+        self.audioInfoChanged.emit()
 
     @Slot(str, str, str, str)
     def _on_state_changed(self, state: str, previous: str, sub: str, reason: str) -> None:
         if self._holo_item is not None:
             self._holo_item.applyState(state, sub)
             if state in {AssistantState.LISTENING.value, AssistantState.CAPTURING_COMMAND.value}:
-                lvl = self._preview_signal_level if self._sm.is_preview_active else 0.0
+                lvl = self._preview_signal_level if self._sm.is_preview_active else self._mic_energy
                 self._holo_item.setAudioEnergy(lvl)
             elif state == AssistantState.SPEAKING.value:
                 lvl = self._preview_signal_level if self._sm.is_preview_active else 0.0
@@ -97,6 +182,7 @@ class NoryxController(QObject):
     @Slot()
     def _refresh_metrics(self) -> None:
         self._snapshot = self._metrics.snapshot()
+        self._windows_mic_privacy = read_windows_mic_privacy_status()
         self._bus.metricsUpdated.emit()
         self.metricsChanged.emit()
 
@@ -129,6 +215,10 @@ class NoryxController(QObject):
     def paused(self) -> bool:
         return self._sm.current_state == AssistantState.PAUSED
 
+    @Property(bool, notify=stateInfoChanged)
+    def activeListeningMode(self) -> bool:
+        return self._sm.current_state == AssistantState.LISTENING and not self._sm.is_preview_active
+
     @Property(str, notify=stateInfoChanged)
     def activeTaskText(self) -> str:
         task = self._tasks.current_task
@@ -138,7 +228,7 @@ class NoryxController(QObject):
 
     @Property(str, constant=True)
     def phaseBanner(self) -> str:
-        return "Phase 1 Active: Desktop Shell & Procedural Holographic HUD — Voice pipeline pending Phases 2-7"
+        return "Phase 2 Active: Shared WASAPI 16 kHz Audio Pipeline & Ctrl+Alt+M — Speech models unlock in Phases 3-7"
 
     @Property(float, notify=stateInfoChanged)
     def previewSignalLevel(self) -> float:
@@ -155,6 +245,68 @@ class NoryxController(QObject):
             elif st == AssistantState.SPEAKING:
                 self._holo_item.setTtsAmplitude(val)
         self.stateInfoChanged.emit()
+
+    # --- Audio & Hotkey Properties ---
+    @Property(bool, notify=audioInfoChanged)
+    def micCapturing(self) -> bool:
+        return self._mic_capturing
+
+    @Property(str, notify=audioInfoChanged)
+    def activeDeviceName(self) -> str:
+        return self._active_device_name
+
+    @Property(int, notify=audioInfoChanged)
+    def activeDeviceIndex(self) -> int:
+        return self._active_device_index
+
+    @Property(int, notify=audioInfoChanged)
+    def activeNativeSampleRate(self) -> int:
+        return self._active_native_rate
+
+    @Property(str, notify=metricsChanged)
+    def windowsMicPrivacy(self) -> str:
+        return self._windows_mic_privacy
+
+    @Property(bool, notify=audioInfoChanged)
+    def hotkeyRegistered(self) -> bool:
+        return self._hotkey_registered
+
+    @Property(str, notify=audioInfoChanged)
+    def hotkeyStatus(self) -> str:
+        return self._hotkey_status
+
+    @Property(str, notify=audioInfoChanged)
+    def lastAudioError(self) -> str:
+        return self._last_audio_error
+
+    @Property(float, notify=audioLevelChanged)
+    def micEnergyLevel(self) -> float:
+        return self._mic_energy
+
+    @Property(float, notify=audioLevelChanged)
+    def micRms(self) -> float:
+        return self._mic_rms
+
+    @Property(float, notify=audioLevelChanged)
+    def micDbfs(self) -> float:
+        return self._mic_dbfs
+
+    @Property(float, notify=metricsChanged)
+    def audioBufferKb(self) -> float:
+        if self._capture is None:
+            return 0.0
+        return round(self._capture.ring_buffer.memory_bytes / 1024.0, 1)
+
+    @Property(float, notify=metricsChanged)
+    def audioBufferedSeconds(self) -> float:
+        if self._capture is None:
+            return 0.0
+        rb = self._capture.ring_buffer
+        return round(rb.available_samples / float(rb.sample_rate), 2)
+
+    @Property(list, notify=audioInfoChanged)
+    def audioDeviceItems(self) -> List[Dict[str, Any]]:
+        return [asdict(d) for d in self._audio_devices]
 
     # --- HUD Visibility ---
     @Property(bool, notify=hudVisibilityChanged)
@@ -182,29 +334,79 @@ class NoryxController(QObject):
     def showControlCenter(self) -> None:
         self.controlCenterRequested.emit()
 
-    # --- Real Lifecycle Controls ---
+    # --- Real Lifecycle & Audio Controls ---
     @Slot()
     def togglePause(self) -> None:
         cur = self._sm.current_state
         if cur == AssistantState.MICROPHONE_OFF:
-            self._log("WARNING", "State", "Cannot pause while microphone state is MICROPHONE_OFF")
+            self._log("WARNING", "State", "Cannot pause while NORYX microphone is muted")
             return
         if cur == AssistantState.PAUSED:
-            self._sm.transition(AssistantState.IDLE, "Resumed from pause")
+            self._sm.transition(AssistantState.IDLE, "Resumed to standby")
             self._log("INFO", "State", "Resumed to IDLE standby")
         else:
             self._sm.transition(AssistantState.PAUSED, "Paused by user")
             self._log("INFO", "State", "Switched to PAUSED")
 
     @Slot()
-    def toggleMute(self) -> None:
+    def toggleListeningMode(self) -> None:
+        """Toggle between calm IDLE standby and live mic-reactive LISTENING mode."""
         cur = self._sm.current_state
-        if cur == AssistantState.MICROPHONE_OFF:
-            self._sm.transition(AssistantState.IDLE, "Microphone state unmuted (WASAPI capture unlocks in Phase 2)")
-            self._log("INFO", "Mic", "Microphone state restored to IDLE (Phase 2 hardware capture pending)")
+        if cur == AssistantState.MICROPHONE_OFF or not self._mic_capturing:
+            self._log("WARNING", "Audio", "Resume NORYX microphone before entering active listening")
+            return
+        if cur == AssistantState.LISTENING and not self._sm.is_preview_active:
+            self._sm.transition(AssistantState.IDLE, "Returned to calm standby (capture active)")
+            self._log("INFO", "State", "Exited active listening test -> IDLE")
         else:
-            self._sm.transition(AssistantState.MICROPHONE_OFF, "Microphone muted by user")
-            self._log("INFO", "Mic", "Microphone state set to MICROPHONE_OFF")
+            self._sm.transition(AssistantState.LISTENING, "Live microphone input active (Phase 2 mic reactivity)")
+            self._log("INFO", "State", "Entered live LISTENING mode (real microphone energy -> HUD)")
+
+    @Slot()
+    def toggleMute(self) -> None:
+        """Hard-stop NORYX WASAPI capture and discard ring buffer, or safely reopen it."""
+        if self._sm.current_state == AssistantState.MICROPHONE_OFF:
+            self._last_audio_error = ""
+            if self._capture is not None:
+                ok = self._capture.start(refresh_devices=True)
+                if not ok:
+                    self._sm.transition(AssistantState.MICROPHONE_OFF, self._last_audio_error or "Microphone unavailable")
+                    return
+            self._sm.transition(AssistantState.IDLE, "NORYX microphone capture resumed")
+            self._log("INFO", "Mic", f"Resumed NORYX WASAPI capture on '{self._active_device_name}'")
+        else:
+            if self._capture is not None:
+                self._capture.stop(clear_buffer=True)
+            self._sm.transition(
+                AssistantState.MICROPHONE_OFF,
+                "NORYX capture stopped & temporary buffer discarded (OS global mic unaffected)",
+            )
+            self._log("INFO", "Mic", "Stopped NORYX capture stream and cleared in-memory audio buffer")
+        self.metricsChanged.emit()
+
+    @Slot(int)
+    def selectAudioDevice(self, device_index: int) -> None:
+        if self._capture is None:
+            return
+        self._last_audio_error = ""
+        ok = self._capture.switch_device(int(device_index))
+        self.refreshAudioDevices(refresh_portaudio=False)
+        if ok:
+            self._log("INFO", "Audio", f"Selected input device index={device_index} ('{self._active_device_name}')")
+        else:
+            self._sm.transition(AssistantState.MICROPHONE_OFF, self._last_audio_error or "Device switch failed")
+
+    @Slot()
+    def refreshAudioDevices(self, *, refresh_portaudio: bool = True) -> None:
+        if self._device_manager is None:
+            return
+        can_reinit = refresh_portaudio and (self._capture is None or not self._capture.is_capturing)
+        try:
+            self._audio_devices = self._device_manager.list_input_devices(refresh_portaudio=can_reinit)
+            self.audioInfoChanged.emit()
+            self._log("INFO", "Audio", f"Discovered {len(self._audio_devices)} Windows WASAPI input device(s)")
+        except Exception as exc:
+            self._log("ERROR", "Audio", f"Audio device scan failed: {exc}")
 
     @Slot(str, str)
     def previewVisualState(self, state_name: str, sub_name: str = "NONE") -> None:
@@ -222,8 +424,9 @@ class NoryxController(QObject):
 
     @Slot()
     def resetPreviewState(self) -> None:
-        self._sm.clear_preview(AssistantState.IDLE)
-        self._log("INFO", "Preview", "Exited visual preview; returned to IDLE")
+        target = AssistantState.MICROPHONE_OFF if (self._capture is not None and not self._capture.is_capturing) else AssistantState.IDLE
+        self._sm.clear_preview(target)
+        self._log("INFO", "Preview", f"Exited visual preview; returned to {target.value}")
 
     @Slot()
     def refreshApplications(self) -> None:
@@ -241,6 +444,10 @@ class NoryxController(QObject):
     def shutdown(self) -> None:
         self._metrics_timer.stop()
         self._metrics.set_hud_rendering_active(False)
+        if self._hotkey is not None:
+            self._hotkey.unregister()
+        if self._capture is not None:
+            self._capture.stop(clear_buffer=True)
         if self._holo_item is not None:
             self._holo_item.renderingActive = False
 
@@ -288,7 +495,16 @@ class NoryxController(QObject):
     # --- Structured List Models for QML ---
     @Property(list, notify=hudVisibilityChanged)
     def healthItems(self) -> List[Dict[str, Any]]:
-        return [asdict(item) for item in collect_phase1_health(self._hud_visible)]
+        return [
+            asdict(item)
+            for item in collect_runtime_health(
+                hud_visible=self._hud_visible,
+                mic_active=self._mic_capturing,
+                mic_detail=f"Active ({self._active_device_name})" if self._mic_capturing else "Stopped",
+                hotkey_registered=self._hotkey_registered,
+                hotkey_detail=self._hotkey_status,
+            )
+        ]
 
     @Property(list, notify=applicationsChanged)
     def applicationItems(self) -> List[Dict[str, Any]]:
@@ -322,11 +538,11 @@ class NoryxController(QObject):
     @Property(list, constant=True)
     def permittedOperations(self) -> List[Dict[str, str]]:
         return [
+            {"name": "Hard Mute & Hotkey Microphone Control (Ctrl+Alt+M)", "phase": "Active (Phase 2)"},
             {"name": "Launch Whitelisted Local Applications", "phase": "Phase 8"},
             {"name": "Switch, Minimise, Maximise, Close Windows (UIA)", "phase": "Phase 8"},
             {"name": "Search Permitted Local Folders", "phase": "Phase 8"},
             {"name": "Open Validated Local Files & Folders", "phase": "Phase 8"},
             {"name": "Upload File to Loopback AI App (On-Screen Confirm)", "phase": "Phase 9"},
             {"name": "Local Email Draft Preparation (Clipboard Only)", "phase": "Phase 8"},
-            {"name": "Hard Mute & Hotkey Microphone Control (Ctrl+Alt+M)", "phase": "Phase 2"},
         ]
