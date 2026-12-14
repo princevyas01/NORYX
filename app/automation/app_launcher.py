@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -165,6 +166,207 @@ def discover_installed_windows_apps(limit: int = 80) -> List[DiscoveredApp]:
     return sorted(found.values(), key=lambda x: x.display_name.lower())
 
 
+def discover_start_apps(limit: int = 160) -> List[ApplicationEntry]:
+    """Discover installed Windows Store / UWP & Start Menu AppsFolder entries safely."""
+    out: List[ApplicationEntry] = []
+    seen_names: Set[str] = set()
+    try:
+        ps = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        raw = (ps.stdout or "").strip()
+        if ps.returncode != 0 or not raw:
+            return out
+        import json as _json
+
+        parsed = _json.loads(raw)
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        for it in items:
+            if len(out) >= limit:
+                break
+            name = re.sub(r"\s+", " ", str(it.get("Name", "")).strip())
+            appid = str(it.get("AppID", "")).strip()
+            if not name or not appid or any(tok in name.lower() for tok in _SKIP_SHORTCUT_TOKENS):
+                continue
+            app_low = appid.lower()
+            if any(b.replace(".exe", "") in app_low or b in app_low for b in DISALLOWED_SHELL_BINARIES):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9._!\\-]+", appid):
+                continue
+            slug = _slugify_id(name)
+            if slug in seen_names:
+                continue
+            seen_names.add(slug)
+            out.append(
+                ApplicationEntry(
+                    id=f"uwp:{slug}",
+                    display_name=name,
+                    resolved_target=f"shell:AppsFolder\\{appid}",
+                    available=True,
+                    args=[],
+                    window_backend="win32",
+                    is_uri=True,
+                    is_user_added=False,
+                    process_hints=[],
+                )
+            )
+    except Exception:
+        pass
+    return out
+
+
+_START_APPS_CACHE_MEM: Optional[List[ApplicationEntry]] = None
+_START_APPS_BG_STARTED = False
+_START_APPS_CACHE_LOCK = threading.Lock()
+
+
+def _start_apps_cache_file() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"))
+    return base / "NORYX" / "start_apps_cache.json"
+
+
+def _load_cached_start_apps(max_age_sec: float = 86400.0) -> tuple[List[ApplicationEntry], bool]:
+    global _START_APPS_CACHE_MEM
+    with _START_APPS_CACHE_LOCK:
+        if _START_APPS_CACHE_MEM is not None:
+            return list(_START_APPS_CACHE_MEM), False
+    cache_path = _start_apps_cache_file()
+    if not cache_path.is_file():
+        return [], True
+    try:
+        stale = (time.time() - cache_path.stat().st_mtime) > max_age_sec
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        entries: List[ApplicationEntry] = []
+        for it in raw if isinstance(raw, list) else []:
+            aid = str(it.get("id", "")).strip()
+            name = str(it.get("display_name", "")).strip()
+            tgt = str(it.get("resolved_target", "")).strip()
+            if aid and name and re.fullmatch(r"shell:AppsFolder\\[A-Za-z0-9._!\\-]+", tgt):
+                entries.append(
+                    ApplicationEntry(
+                        id=aid,
+                        display_name=name,
+                        resolved_target=tgt,
+                        available=True,
+                        args=[],
+                        window_backend="win32",
+                        is_uri=True,
+                        is_user_added=False,
+                        process_hints=[],
+                    )
+                )
+        with _START_APPS_CACHE_LOCK:
+            _START_APPS_CACHE_MEM = entries
+        return list(entries), stale
+    except Exception:
+        return [], True
+
+
+def _refresh_start_apps_cache_async() -> None:
+    global _START_APPS_BG_STARTED
+    with _START_APPS_CACHE_LOCK:
+        if _START_APPS_BG_STARTED:
+            return
+        _START_APPS_BG_STARTED = True
+
+    def _bg() -> None:
+        global _START_APPS_CACHE_MEM
+        try:
+            fresh = discover_start_apps(limit=160)
+            if fresh:
+                with _START_APPS_CACHE_LOCK:
+                    _START_APPS_CACHE_MEM = fresh
+                p = _start_apps_cache_file()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                payload = [{"id": e.id, "display_name": e.display_name, "resolved_target": e.resolved_target} for e in fresh]
+                p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg, name="noryx-startapps-cache", daemon=True).start()
+
+
+def discover_all_system_entries(exclude_ids: Set[str] | None = None) -> List[ApplicationEntry]:
+    """Discover desktop Start Menu EXEs, safe built-in GUI tools, and cached Store AppsFolder entries quickly."""
+    excl = {e.lower() for e in (exclude_ids or set())}
+    entries: List[ApplicationEntry] = []
+    seen_ids: Set[str] = set(excl)
+    seen_names: Set[str] = set()
+
+    # 1. Start Menu shortcuts + Registry App Paths EXEs
+    for d in discover_installed_windows_apps(limit=150):
+        did = d.id.lower()
+        dname = d.display_name.lower()
+        if did in seen_ids or dname in seen_names:
+            continue
+        seen_ids.add(did)
+        seen_names.add(dname)
+        entries.append(
+            ApplicationEntry(
+                id=did,
+                display_name=d.display_name,
+                resolved_target=d.executable_path,
+                available=True,
+                args=[],
+                window_backend="win32",
+                is_uri=False,
+                is_user_added=False,
+                process_hints=[Path(d.executable_path).name.lower()],
+            )
+        )
+
+    # 2. Safe built-in Windows GUI utilities (never shells)
+    win_sys = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32"
+    builtin_tools = [
+        ("notepad", "Notepad", win_sys / "notepad.exe"),
+        ("paint", "Paint", win_sys / "mspaint.exe"),
+        ("task_manager", "Task Manager", win_sys / "Taskmgr.exe"),
+        ("snipping_tool", "Snipping Tool", win_sys / "SnippingTool.exe"),
+        ("control_panel", "Control Panel", win_sys / "control.exe"),
+    ]
+    for tid, tname, texe in builtin_tools:
+        if tid in seen_ids or tname.lower() in seen_names or not texe.is_file():
+            continue
+        seen_ids.add(tid)
+        seen_names.add(tname.lower())
+        entries.append(
+            ApplicationEntry(
+                id=tid,
+                display_name=tname,
+                resolved_target=str(texe),
+                available=True,
+                args=[],
+                window_backend="win32",
+                is_uri=False,
+                is_user_added=False,
+                process_hints=[texe.name.lower()],
+            )
+        )
+
+    # 3. Store / AppsFolder GUI apps from non-blocking JSON cache (async PowerShell refresh if missing/stale)
+    cached_uwp, needs_refresh = _load_cached_start_apps()
+    if needs_refresh:
+        _refresh_start_apps_cache_async()
+    for u in cached_uwp:
+        uname = u.display_name.lower()
+        if u.id.lower() in seen_ids or uname in seen_names:
+            continue
+        # Skip plain Windows built-in name collisions if EXE already added
+        slug = u.id.split(":", 1)[-1]
+        if slug in seen_ids:
+            continue
+        seen_ids.add(u.id.lower())
+        seen_names.add(uname)
+        entries.append(u)
+
+    return entries
+
+
 def match_registered_application(phrase: str, applications: Iterable[ApplicationEntry]) -> Optional[ApplicationEntry]:
     """Match a spoken or typed application phrase strictly against registered local applications."""
     clean = re.sub(r"[\.\!\?,]+$", "", (phrase or "").strip().lower())
@@ -277,9 +479,31 @@ def launch_verified_application(
 
     try:
         if entry.is_uri:
-            if not entry.resolved_target.lower().startswith("ms-settings:"):
+            low_u = entry.resolved_target.lower()
+            if low_u.startswith("ms-settings:"):
+                os.startfile(entry.resolved_target)  # noqa: S606
+            elif low_u.startswith("shell:appsfolder\\"):
+                cflags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                subprocess.Popen(
+                    ["explorer.exe", entry.resolved_target],
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=cflags,
+                )
+                return AppLaunchResult(
+                    ok=True,
+                    action="OPEN_APPLICATION",
+                    app_id=entry.id,
+                    display_name=entry.display_name,
+                    message=f"Opening {entry.display_name}.",
+                    evidence_kind="shell_appsfolder",
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                )
+            else:
                 return AppLaunchResult(False, "OPEN_APPLICATION", entry.id, entry.display_name, "Blocked unsupported URI scheme.")
-            os.startfile(entry.resolved_target)  # noqa: S606
         else:
             cmd = [os.path.expandvars(entry.resolved_target), *list(entry.args or [])]
             cflags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
