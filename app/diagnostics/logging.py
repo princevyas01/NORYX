@@ -8,8 +8,25 @@ from datetime import datetime
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import re
 import threading
 from typing import Deque, List
+
+
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b(bearer|token|api[_-]?key|password|secret|authorization)\s*[:=]\s*[^\s,;]+"), r"\1=[REDACTED]"),
+    (re.compile(r"(?i)\bsk-[a-z0-9]{16,}\b"), "[REDACTED_KEY]"),
+)
+
+
+def sanitize_log_message(message: str) -> str:
+    """Strip credentials, tokens, and newlines before persisting local diagnostic entries."""
+    clean = str(message or "").replace("\r", " ").replace("\n", " ").strip()
+    for pat, repl in _REDACT_PATTERNS:
+        clean = pat.sub(repl, clean)
+    if len(clean) > 320:
+        clean = clean[:317] + "..."
+    return clean
 
 
 @dataclass(frozen=True)
@@ -44,15 +61,16 @@ class DiagnosticLogger:
 
     def log(self, level: str, component: str, message: str) -> DiagnosticRecord:
         now = datetime.now().strftime("%H:%M:%S")
+        safe_msg = sanitize_log_message(message)
         rec = DiagnosticRecord(
             timestamp=now,
             level=level.upper(),
             component=component,
-            message=message,
+            message=safe_msg,
         )
         with self._lock:
             self._entries.append(rec)
-        log_msg = f"[{component}] {message}"
+        log_msg = f"[{component}] {safe_msg}"
         lvl = rec.level
         if lvl == "ERROR":
             self._logger.error(log_msg)
