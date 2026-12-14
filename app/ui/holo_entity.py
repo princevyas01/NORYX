@@ -1,4 +1,4 @@
-"""Procedural 3D HDR golden holographic sphere renderer for PySide6 Qt Quick."""
+"""Procedural 3D golden holographic sphere renderer using internal float32 HDR-style compositing (8-bit SDR output)."""
 
 from __future__ import annotations
 
@@ -235,7 +235,7 @@ def build_reference_hologram(seed: int = 20261214) -> HologramDataset:
 
 
 class HoloEntityItem(QQuickPaintedItem):
-    """HDR additive golden holographic sphere rendered inside Qt Quick."""
+    """Golden holographic sphere using internal float32 HDR-style compositing into 8-bit SDR RGBA8888."""
 
     stateLabelChanged = Signal()
 
