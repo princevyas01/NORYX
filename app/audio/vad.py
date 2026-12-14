@@ -118,6 +118,7 @@ class CommandCaptureSession:
         self._pending = np.zeros(0, dtype=np.float32)
         self._lock = threading.Lock()
         self._started_at = time.perf_counter()
+        self._last_feed_at = self._started_at
         self._post_samples = 0
         self._speech_seen = False
         self._last_speech_at = self._started_at
@@ -136,6 +137,7 @@ class CommandCaptureSession:
         with self._lock:
             if self._finished:
                 return
+            self._last_feed_at = time.perf_counter()
             arr = np.ascontiguousarray(mono_16k, dtype=np.float32).ravel()
             if len(arr) > 0:
                 self._post_chunks.append(arr)
@@ -149,7 +151,7 @@ class CommandCaptureSession:
                 now = time.perf_counter()
                 # Use both Silero speech detector and envelope backup to prevent cutoff on soft speech
                 rms = float(np.sqrt(np.mean(win * win)))
-                if self._vad.is_speech_detected() or rms >= 0.018:
+                if self._vad.is_speech_detected() or rms >= 0.010:
                     self._speech_seen = True
                     self._last_speech_at = now
 
@@ -174,8 +176,10 @@ class CommandCaptureSession:
             if self._finished:
                 return
             now = time.perf_counter()
-            if (now - self._started_at) >= self._max_utterance_s or (
-                not self._speech_seen and (now - self._started_at) >= self._initial_wait_s
+            if (
+                (now - self._started_at) >= self._max_utterance_s
+                or (not self._speech_seen and (now - self._started_at) >= self._initial_wait_s)
+                or (self._speech_seen and (now - self._last_feed_at) >= max(0.8, self._end_silence_s + 0.35))
             ):
                 result = self._finalize_locked(timed_out=True)
         if result is not None:
