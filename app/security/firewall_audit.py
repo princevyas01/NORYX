@@ -37,19 +37,21 @@ def discover_noryx_owned_executables(project_root: Optional[Path] = None) -> Dic
     root = (project_root or get_project_root()).resolve()
     res_root = get_resource_root()
     bundled_node = res_root / "playwright" / "driver" / "node.exe"
+    internal_node = root / "_internal" / "playwright" / "driver" / "node.exe"
     venv_node = root / ".venv" / "Lib" / "site-packages" / "playwright" / "driver" / "node.exe"
-    node_path = bundled_node if bundled_node.is_file() else venv_node
+    node_path = bundled_node if bundled_node.is_file() else (internal_node if internal_node.is_file() else venv_node)
+    local_packaged = root / "NORYX.exe"
     packaged_exe = (
         Path(sys.executable).resolve(strict=False)
         if getattr(sys, "frozen", False)
-        else (root / "dist" / "NORYX" / "NORYX.exe").resolve(strict=False)
+        else (local_packaged if local_packaged.is_file() else (root / "dist" / "NORYX" / "NORYX.exe")).resolve(strict=False)
     )
     out: Dict[str, str] = {
         "main_runtime": str(Path(sys.executable).resolve(strict=False)),
         "main_packaged": str(packaged_exe),
         "qwen_server": str((root / "models" / "llm" / "llama-cpp" / "llama-server.exe").resolve(strict=False)),
         "pocket_tts": str((root / "models" / "tts" / "pocket-tts" / "pocket-tts.exe").resolve(strict=False)),
-        "kokoro_worker_py": str((root.parent / "tts_eval" / "kokoro_venv" / "Scripts" / "python.exe").resolve(strict=False)),
+        "kokoro_worker": str((root / "runtime" / "kokoro" / "noryx-kokoro-worker.exe").resolve(strict=False)),
         "playwright_node": str(node_path.resolve(strict=False)),
     }
     pw_root = Path.home() / "AppData" / "Local" / "ms-playwright"
@@ -117,7 +119,7 @@ def audit_windows_firewall_isolation(
         if required_subprocesses is not None
         else [
             p for k, p in owned.items()
-            if k in {"qwen_server", "pocket_tts", "playwright_node", "playwright_chromium"} and Path(p).is_file()
+            if k in {"qwen_server", "pocket_tts", "kokoro_worker", "playwright_node", "playwright_chromium"} and Path(p).is_file()
         ]
     )
 
