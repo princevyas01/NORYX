@@ -34,6 +34,10 @@ def collect_runtime_health(
     hotkey_detail: str = "Not registered",
     wake_active: bool = False,
     wake_detail: str = "Not implemented yet",
+    speaker_active: bool = False,
+    speaker_detail: str = "Not enrolled / Phase 4",
+    asr_active: bool = False,
+    asr_detail: str = "Not loaded / Phase 5",
 ) -> List[ComponentStatus]:
     """Return real module readiness without fabricating unimplemented phases."""
     return [
@@ -49,8 +53,8 @@ def collect_runtime_health(
         ComponentStatus("Microphone Capture (WASAPI)", mic_active, "Phase 2", mic_detail),
         ComponentStatus("Global Hotkey (Ctrl+Alt+M)", hotkey_registered, "Phase 2", hotkey_detail),
         ComponentStatus("Wake-Word Detector (KWS)", wake_active, "Phase 3", wake_detail),
-        ComponentStatus("Owner Voice Verification", False, "Phase 4", "Not enrolled / Phase 4"),
-        ComponentStatus("Streaming ASR (Zipformer)", False, "Phase 5", "Not loaded / Phase 5"),
+        ComponentStatus("Owner Voice Verification", speaker_active, "Phase 4", speaker_detail),
+        ComponentStatus("Local ASR (Whisper base.en)", asr_active, "Phase 5", asr_detail),
         ComponentStatus("Optional LLM (Qwen3-0.6B)", False, "Phase 6", "Unloaded / Phase 6"),
         ComponentStatus("Male TTS (Kokoro-82M)", False, "Phase 7", "Not loaded / Phase 7"),
         ComponentStatus("Windows Action Execution", False, "Phase 8", "Read-only registry scan"),

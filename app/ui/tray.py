@@ -26,7 +26,7 @@ class TrayController:
         self._on_exit = on_exit
 
         self._tray = QSystemTrayIcon(QIcon(str(icon_path)))
-        self._tray.setToolTip("NORYX — Local Desktop Operator (Phase 3 Wake)")
+        self._tray.setToolTip("NORYX — Local Desktop Operator (Phases 4-5 Voice + ASR)")
 
         self._menu = QMenu()
         self._act_cc = QAction("Show / Hide Control Center", self._menu)
@@ -67,7 +67,7 @@ class TrayController:
 
     def _sync_labels(self) -> None:
         st = self._controller.currentState
-        self._tray.setToolTip(f"NORYX [{st}] — Local Only (Phase 3)")
+        self._tray.setToolTip(f"NORYX [{st}] — Local Only (Phase 5)")
         self._act_pause.setText("Resume from Pause" if self._controller.paused else "Pause Listening")
         self._act_mute.setText(
             "Resume NORYX Mic (Ctrl+Alt+M)" if self._controller.micMuted else "Mute NORYX Mic (Ctrl+Alt+M)"

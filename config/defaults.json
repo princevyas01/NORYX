@@ -1,7 +1,7 @@
 {
   "application": {
     "name": "NORYX",
-    "version": "0.3.0-phase3",
+    "version": "0.5.0-phase5",
     "local_only": true,
     "diagnostic_audio_capture": false
   },
@@ -14,7 +14,27 @@
     "keywords_score": 1.2,
     "threshold": 0.22,
     "cooldown_seconds": 1.8,
-    "hold_state_ms": 1400
+    "hold_state_ms": 1200
+  },
+  "speaker": {
+    "model_path": "models/speaker/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    "profile_filename": "owner_voice_profile.dpapi",
+    "num_threads": 2,
+    "required_samples": 8,
+    "max_samples": 10,
+    "similarity_threshold": 0.55,
+    "min_voiced_seconds": 0.55,
+    "min_enroll_voiced_seconds": 0.85
+  },
+  "asr": {
+    "vad_model_path": "models/asr/silero_vad.onnx",
+    "model_dir": "models/asr/sherpa-onnx-whisper-base.en",
+    "num_threads": 2,
+    "vad_threshold": 0.45,
+    "end_silence_seconds": 0.85,
+    "initial_wait_seconds": 2.6,
+    "max_utterance_seconds": 9.0,
+    "pre_wake_seconds": 1.6
   },
   "voice": {
     "tts_voice": "am_michael",

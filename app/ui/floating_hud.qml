@@ -141,13 +141,19 @@ Window {
                                  ? "NORYX muted (OS unchanged)"
                                  : (noryx.currentState === "WAKE_DETECTED"
                                     ? "Recognised: Hey Noryx"
-                                    : (noryx.paused
-                                       ? "Wake monitor paused"
-                                       : (noryx.wakeMonitoring
-                                          ? "Wake monitor: Hey Noryx"
-                                          : (noryx.micCapturing
-                                             ? "Phase 3 · WASAPI 16 kHz"
-                                             : "Phase 3 · Mic capture off")))))
+                                    : (noryx.currentState === "CAPTURING_COMMAND"
+                                       ? "Listening for command..."
+                                       : (noryx.currentState === "VERIFYING_OWNER"
+                                          ? "Verifying owner voice..."
+                                          : (noryx.currentState === "RECOGNISING_SPEECH"
+                                             ? (noryx.lastTranscript !== "" ? noryx.lastTranscript : "Transcribing locally...")
+                                             : (noryx.paused
+                                                ? "Wake monitor paused"
+                                                : (noryx.wakeMonitoring
+                                                   ? (noryx.ownerEnrolled ? "Wake ready: Hey Noryx" : "Enroll voice in Settings")
+                                                   : (noryx.micCapturing
+                                                      ? "WASAPI 16 kHz active"
+                                                      : "Mic capture off"))))))))
                         color: noryx.micMuted ? "#D97B6C" : "#6C7788"
                         font.family: "Segoe UI"
                         font.pixelSize: 11

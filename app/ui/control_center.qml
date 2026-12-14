@@ -199,7 +199,7 @@ Window {
                     }
 
                     StatusPill {
-                        text: "PHASE 3 WAKE WORD"
+                        text: "PHASES 4-5 VOICE + ASR"
                         tone: "amber"
                     }
 
@@ -372,21 +372,28 @@ Window {
                                 valueColor: noryx.currentState === "WAKE_DETECTED"
                                             ? "#F7CB6B"
                                             : (noryx.wakeMonitoring ? "#75C694" : "#8F9BAD")
-                                note: "Any speaker triggers WAKE_DETECTED. Owner verification unlocks in Phase 4."
+                                note: noryx.ownerEnrolled ? "Gated behind owner voice verification." : "Requires owner enrollment before ASR runs."
                             }
                             MetricRow {
                                 label: "Owner Voice Profile"
-                                value: "NOT ENROLLED (Phase 4)"
-                                valueColor: "#8F9BAD"
-                                note: "WeSpeaker DPAPI profile enrollment unlocks in Phase 4"
+                                value: noryx.ownerEnrolled ? "ENROLLED (DPAPI Protected)" : "NOT ENROLLED (Activation Locked)"
+                                valueColor: noryx.ownerEnrolled ? "#75C694" : "#DF7D6C"
+                                note: noryx.ownerProfileDetail + " (Cosine threshold " + noryx.speakerThreshold.toFixed(2) + ")"
                             }
                             MetricRow {
                                 label: "Local Speech & Language Models"
-                                value: noryx.wakeLoaded
-                                       ? "KWS INT8 LOADED · ASR / LLM / TTS UNLOADED (Phases 4-7)"
-                                       : "UNLOADED (Phases 3-7)"
-                                valueColor: "#8F9BAD"
-                                note: "No ASR or LLM runs continuously during standby; Zipformer ASR/Qwen3/Kokoro unlock in Phases 5-7"
+                                value: (noryx.wakeLoaded ? "KWS INT8 Loaded" : "KWS Unloaded")
+                                       + " · " + (noryx.speakerLoaded ? "WeSpeaker Loaded" : "WeSpeaker Idle")
+                                       + " · " + (noryx.asrLoaded ? "Whisper base.en INT8 Loaded" : "ASR On-Demand")
+                                       + " · LLM / TTS Pending (Phases 6-7)"
+                                valueColor: "#B4BECC"
+                                note: "Standby runs only KWS (1 thread); Whisper base.en ASR runs only AFTER owner verification succeeds"
+                            }
+                            MetricRow {
+                                label: "Latest Verified Transcript (Phase 5)"
+                                value: noryx.lastTranscript !== "" ? ("\"" + noryx.lastTranscript + "\"") : "None yet (Intent routing unlocks Phase 6)"
+                                valueColor: noryx.lastTranscript !== "" ? "#F5B84B" : "#8F9BAD"
+                                note: "ASR: " + noryx.asrStatusText
                             }
                             MetricRow {
                                 label: "Current Task"
@@ -636,13 +643,23 @@ Window {
                                 valueColor: noryx.currentState === "WAKE_DETECTED"
                                             ? "#F7CB6B"
                                             : (noryx.wakeMonitoring ? "#75C694" : (noryx.wakeLoaded ? "#B4BECC" : "#DF7D6C"))
-                                note: "Sherpa-ONNX GigaSpeech 3.3M INT8 (1 CPU thread) · Any speaker active; owner verification unlocks in Phase 4"
+                                note: "Sherpa-ONNX GigaSpeech 3.3M INT8 (1 CPU thread) · Triggers CAPTURING_COMMAND only when owner enrolled"
                             }
                             MetricRow {
-                                label: "Owner Voice Verification"
-                                value: "Not Configured (Phase 4)"
-                                valueColor: "#8F9BAD"
-                                note: "Requires 8-10 enrollment recordings; stored via Windows DPAPI"
+                                label: "Owner Voice Verification (Phase 4)"
+                                value: noryx.ownerEnrolled
+                                       ? ("ENROLLED · Last: " + noryx.lastVerifyStatus + " (" + noryx.lastVerifyScore.toFixed(3) + ")")
+                                       : "NOT ENROLLED (Voice Activation Blocked)"
+                                valueColor: noryx.ownerEnrolled ? "#75C694" : "#DF7D6C"
+                                note: noryx.ownerProfileDetail + " · Speaker verification reduces unauthorized activation but is not replay-proof biometric auth."
+                            }
+                            MetricRow {
+                                label: "Local Speech Recognition (Phase 5)"
+                                value: noryx.lastTranscript !== ""
+                                       ? ("\"" + noryx.lastTranscript + "\" (" + noryx.asrLatencyMs.toFixed(0) + " ms)")
+                                       : noryx.asrStatusText
+                                valueColor: noryx.lastTranscript !== "" ? "#F5B84B" : "#B4BECC"
+                                note: "Silero VAD (850 ms trailing silence) -> Owner Verify -> Whisper base.en INT8 (Execution unlocks Phases 6-8)"
                             }
                             MetricRow {
                                 label: "Default Male TTS Voice"
@@ -653,12 +670,108 @@ Window {
                             }
                         }
 
-                        RowLayout {
+                        // Guided Owner Voice Enrollment Panel (8-10 Recordings in Memory -> DPAPI Vector)
+                        Rectangle {
+                            Layout.fillWidth: true
                             Layout.leftMargin: 24
-                            spacing: 10
-                            NoryxButton { text: "Enroll Owner Voice (Phase 4)"; enabledButton: false }
-                            NoryxButton { text: "Preview Male Voice (Phase 7)"; enabledButton: false }
+                            Layout.rightMargin: 24
+                            implicitHeight: enrollCol.implicitHeight + 24
+                            color: "#0C1016"
+                            border.width: 1
+                            border.color: noryx.enrollmentActive ? "#C6831E" : "#1E2634"
+                            radius: 4
+
+                            ColumnLayout {
+                                id: enrollCol
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                spacing: 10
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        text: "OWNER VOICE ENROLLMENT & VERIFICATION (WESPEAKER + WINDOWS DPAPI)"
+                                        color: "#F5B84B"
+                                        font.family: "Consolas"
+                                        font.pixelSize: 11
+                                        font.weight: Font.Bold
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Text {
+                                        text: noryx.enrollmentActive
+                                              ? ("Sample " + noryx.enrollStep + " / " + noryx.enrollRequired)
+                                              : (noryx.ownerEnrolled ? "PROFILE ACTIVE" : "UNENROLLED")
+                                        color: noryx.ownerEnrolled ? "#75C694" : "#B4BECC"
+                                        font.family: "Consolas"
+                                        font.pixelSize: 11
+                                    }
+                                }
+
+                                Text {
+                                    visible: noryx.enrollmentActive
+                                    text: "Prompt " + Math.min(noryx.enrollStep + 1, noryx.enrollRequired) + ": \"" + noryx.currentEnrollPrompt + "\""
+                                    color: "#F4F7FB"
+                                    font.family: "Segoe UI"
+                                    font.pixelSize: 13
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Text {
+                                    text: noryx.enrollmentActive
+                                          ? noryx.enrollStatusMsg
+                                          : ("8 natural recordings are processed in memory via Silero VAD + WeSpeaker, aggregated into a DPAPI-encrypted reference vector, and raw audio is immediately discarded.")
+                                    color: "#8E99AA"
+                                    font.pixelSize: 12
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                RowLayout {
+                                    spacing: 10
+                                    NoryxButton {
+                                        visible: !noryx.enrollmentActive
+                                        text: noryx.ownerEnrolled ? "Re-Enroll Owner Voice" : "Enroll Owner Voice (8 Samples)"
+                                        primary: !noryx.ownerEnrolled
+                                        enabledButton: noryx.micCapturing && !noryx.micMuted
+                                        onClicked: noryx.startVoiceEnrollment()
+                                    }
+                                    NoryxButton {
+                                        visible: noryx.enrollmentActive && noryx.enrollStep < noryx.enrollRequired
+                                        text: noryx.enrollCapturing ? "Recording..." : ("Record Sample " + (noryx.enrollStep + 1) + "/" + noryx.enrollRequired)
+                                        primary: true
+                                        enabledButton: !noryx.enrollCapturing && noryx.micCapturing
+                                        onClicked: noryx.captureEnrollmentSample()
+                                    }
+                                    NoryxButton {
+                                        visible: noryx.enrollmentActive && noryx.enrollStep >= noryx.enrollRequired
+                                        text: "Save Protected Profile (DPAPI)"
+                                        primary: true
+                                        onClicked: noryx.completeVoiceEnrollment()
+                                    }
+                                    NoryxButton {
+                                        visible: noryx.enrollmentActive
+                                        text: "Cancel Enrollment"
+                                        onClicked: noryx.cancelVoiceEnrollment()
+                                    }
+                                    NoryxButton {
+                                        visible: !noryx.enrollmentActive && noryx.ownerEnrolled
+                                        text: noryx.verifyTestCapturing ? "Listening..." : "Test Voice Verification"
+                                        enabledButton: noryx.micCapturing && !noryx.verifyTestCapturing
+                                        onClicked: noryx.testVoiceVerification()
+                                    }
+                                    NoryxButton {
+                                        visible: !noryx.enrollmentActive && noryx.ownerEnrolled
+                                        text: "Remove Profile"
+                                        danger: true
+                                        onClicked: noryx.removeVoiceProfile()
+                                    }
+                                    NoryxButton { text: "Preview Male Voice (Phase 7)"; enabledButton: false }
+                                }
+                            }
                         }
+
+                        Item { height: 16 }
                     }
                 }
 
@@ -939,7 +1052,9 @@ Window {
                             MetricRow {
                                 label: "Model Residency"
                                 value: (noryx.wakeLoaded ? "KWS: Loaded (INT8 · 1 thread)" : "KWS: Unloaded")
-                                       + " · Speaker: Unloaded · ASR: Unloaded · LLM: Unloaded · TTS: Unloaded"
+                                       + " · " + (noryx.speakerLoaded ? "Speaker: Loaded" : "Speaker: Unloaded")
+                                       + " · " + (noryx.asrLoaded ? "ASR: Whisper base.en INT8" : "ASR: On-Demand")
+                                       + " · LLM: Unloaded · TTS: Unloaded"
                                 valueColor: noryx.wakeLoaded ? "#F5B84B" : "#8F9BAD"
                                 showSeparator: false
                             }
@@ -1079,7 +1194,7 @@ Window {
                             Layout.rightMargin: 24
                             spacing: 0
                             Text {
-                                text: "PIPELINE LATENCIES (PHASE 3 LIVE · PHASES 4-8 PENDING)"
+                                text: "PIPELINE LATENCIES (PHASES 3-5 LIVE · PHASES 6-8 PENDING)"
                                 color: "#8793A4"
                                 font.family: "Consolas"
                                 font.pixelSize: 11
@@ -1095,7 +1210,25 @@ Window {
                                 valueColor: noryx.wakeLoaded ? "#75C694" : "#8F9BAD"
                                 note: "Continuous 30 ms standby chunk decode latency & end-of-phrase event dispatch"
                             }
-                            MetricRow { label: "Speaker / ASR / LLM / Action / TTS"; value: "Not measured (Phases 4-8 pending)"; valueColor: "#8F9BAD"; showSeparator: false }
+                            MetricRow {
+                                label: "Owner Speaker Verification (WeSpeaker)"
+                                value: noryx.lastVerifyMs > 0
+                                       ? (noryx.lastVerifyStatus + " | Cosine: " + noryx.lastVerifyScore.toFixed(3) + " | " + noryx.lastVerifyMs.toFixed(1) + " ms")
+                                       : (noryx.ownerEnrolled ? "Ready (no runtime verification run yet)" : "Not enrolled")
+                                valueColor: noryx.lastVerifyStatus.indexOf("VERIFIED") >= 0 || noryx.lastVerifyStatus.indexOf("PASSED") >= 0
+                                            ? "#75C694"
+                                            : (noryx.lastVerifyStatus.indexOf("REJECTED") >= 0 ? "#DF7D6C" : "#8F9BAD")
+                                note: "Threshold " + noryx.speakerThreshold.toFixed(2) + " (Silero VAD-trimmed cosine against DPAPI profile)"
+                            }
+                            MetricRow {
+                                label: "Speech Recognition (Whisper base.en INT8)"
+                                value: noryx.asrLatencyMs > 0
+                                       ? ("ASR: " + noryx.asrLatencyMs.toFixed(1) + " ms | VAD Window: " + noryx.vadCaptureMs.toFixed(0) + " ms | \"" + noryx.lastTranscript + "\"")
+                                       : noryx.asrStatusText
+                                valueColor: noryx.asrLatencyMs > 0 ? "#F5B84B" : "#8F9BAD"
+                                note: "Executes strictly AFTER owner verification succeeds"
+                            }
+                            MetricRow { label: "LLM / Action / TTS"; value: "Not measured (Phases 6-8 pending)"; valueColor: "#8F9BAD"; showSeparator: false }
                         }
 
                         // Event Log

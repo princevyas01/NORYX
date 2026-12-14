@@ -29,5 +29,5 @@ def test_phase1_health_does_not_claim_unimplemented_phases() -> None:
     assert items["Microphone Capture (WASAPI)"].ready is False
     assert items["Wake-Word Detector (KWS)"].ready is False
     assert items["Owner Voice Verification"].ready is False
-    assert items["Streaming ASR (Zipformer)"].ready is False
+    assert items["Local ASR (Whisper base.en)"].ready is False
     assert items["Male TTS (Kokoro-82M)"].ready is False

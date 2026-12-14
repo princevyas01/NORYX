@@ -17,6 +17,9 @@ from app.audio.audio_buffer import BoundedRingBuffer
 from app.audio.capture import SharedAudioCapture
 from app.audio.device_manager import AudioDeviceManager
 from app.audio.hotkey import GlobalHotkeyManager
+from app.audio.speaker_verification import SpeakerConfig, SpeakerVerifier
+from app.audio.speech_recognition import AsrConfig, SpeechRecognizer
+from app.audio.vad import SileroVadEngine
 from app.audio.wake_word import WakeWordConfig, WakeWordDetector
 from app.core.configuration import ConfigManager
 from app.core.event_bus import EventBus
@@ -40,6 +43,9 @@ class NoryxRuntime:
     hotkey_manager: GlobalHotkeyManager
     audio_capture: SharedAudioCapture
     wake_detector: WakeWordDetector
+    vad_engine: SileroVadEngine
+    speaker_verifier: SpeakerVerifier
+    speech_recognizer: SpeechRecognizer
 
 
 def create_runtime(
@@ -49,6 +55,8 @@ def create_runtime(
     enable_audio: bool = True,
     enable_hotkey: bool = True,
     enable_wake: bool = True,
+    enable_speaker: bool = True,
+    enable_asr: bool = True,
 ) -> NoryxRuntime:
     """Create and wire the full NORYX PySide6 runtime."""
     os.environ.setdefault("QSG_RHI_BACKEND", os.environ.get("NORYX_RHI_BACKEND", "d3d11"))
@@ -108,6 +116,35 @@ def create_runtime(
     )
     wake_detector = WakeWordDetector(wake_config)
 
+    spk_cfg = config.defaults.get("speaker", {})
+    asr_cfg = config.defaults.get("asr", {})
+    vad_model = project_root / str(asr_cfg.get("vad_model_path", "models/asr/silero_vad.onnx"))
+    vad_engine = SileroVadEngine(
+        model_path=vad_model,
+        threshold=float(asr_cfg.get("vad_threshold", 0.45)),
+        sample_rate=int(audio_cfg.get("sample_rate_hz", 16000)),
+    )
+    speaker_verifier = SpeakerVerifier(
+        SpeakerConfig(
+            model_path=project_root / str(spk_cfg.get("model_path", "models/speaker/wespeaker_en_voxceleb_resnet34_LM.onnx")),
+            profile_path=config.local_data_dir / str(spk_cfg.get("profile_filename", "owner_voice_profile.dpapi")),
+            num_threads=int(spk_cfg.get("num_threads", 2)),
+            required_samples=int(spk_cfg.get("required_samples", 8)),
+            max_samples=int(spk_cfg.get("max_samples", 10)),
+            similarity_threshold=float(spk_cfg.get("similarity_threshold", 0.55)),
+            min_voiced_seconds=float(spk_cfg.get("min_voiced_seconds", 0.55)),
+            min_enroll_voiced_seconds=float(spk_cfg.get("min_enroll_voiced_seconds", 0.85)),
+        ),
+        vad_engine=vad_engine,
+    )
+    speech_recognizer = SpeechRecognizer(
+        AsrConfig(
+            model_dir=project_root / str(asr_cfg.get("model_dir", "models/asr/sherpa-onnx-whisper-base.en")),
+            num_threads=int(asr_cfg.get("num_threads", 2)),
+            sample_rate=int(audio_cfg.get("sample_rate_hz", 16000)),
+        )
+    )
+
     controller = NoryxController(
         config=config,
         state_machine=state_machine,
@@ -118,6 +155,9 @@ def create_runtime(
         device_manager=device_manager,
         audio_capture=audio_capture,
         wake_detector=wake_detector if enable_wake else None,
+        vad_engine=vad_engine,
+        speaker_verifier=speaker_verifier if enable_speaker else None,
+        speech_recognizer=speech_recognizer if enable_asr else None,
     )
 
     engine = QQmlApplicationEngine()
@@ -191,4 +231,7 @@ def create_runtime(
         hotkey_manager=hotkey_mgr,
         audio_capture=audio_capture,
         wake_detector=wake_detector,
+        vad_engine=vad_engine,
+        speaker_verifier=speaker_verifier,
+        speech_recognizer=speech_recognizer,
     )
