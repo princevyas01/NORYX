@@ -40,6 +40,7 @@ ALLOWED_TRANSITIONS: Dict[AssistantState, FrozenSet[AssistantState]] = {
     AssistantState.IDLE: frozenset({
         AssistantState.LISTENING,
         AssistantState.WAKE_DETECTED,
+        AssistantState.INTERPRETING_COMMAND,
         AssistantState.SPEAKING,
         AssistantState.PAUSED,
         AssistantState.MICROPHONE_OFF,
@@ -102,6 +103,7 @@ ALLOWED_TRANSITIONS: Dict[AssistantState, FrozenSet[AssistantState]] = {
         AssistantState.ERROR,
     }),
     AssistantState.EXECUTING: frozenset({
+        AssistantState.WAITING_FOR_CONFIRMATION,
         AssistantState.SPEAKING,
         AssistantState.IDLE,
         AssistantState.PAUSED,
@@ -109,6 +111,7 @@ ALLOWED_TRANSITIONS: Dict[AssistantState, FrozenSet[AssistantState]] = {
         AssistantState.ERROR,
     }),
     AssistantState.SPEAKING: frozenset({
+        AssistantState.WAITING_FOR_CONFIRMATION,
         AssistantState.IDLE,
         AssistantState.LISTENING,
         AssistantState.PAUSED,
@@ -124,10 +127,13 @@ ALLOWED_TRANSITIONS: Dict[AssistantState, FrozenSet[AssistantState]] = {
     AssistantState.MICROPHONE_OFF: frozenset({
         AssistantState.IDLE,
         AssistantState.LISTENING,
+        AssistantState.INTERPRETING_COMMAND,
+        AssistantState.SPEAKING,
         AssistantState.PAUSED,
         AssistantState.ERROR,
     }),
     AssistantState.ERROR: frozenset({
+        AssistantState.SPEAKING,
         AssistantState.IDLE,
         AssistantState.MICROPHONE_OFF,
         AssistantState.PAUSED,
