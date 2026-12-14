@@ -1,7 +1,7 @@
 {
   "application": {
     "name": "NORYX",
-    "version": "0.5.0-phase5",
+    "version": "1.0.0",
     "local_only": true,
     "diagnostic_audio_capture": false
   },
@@ -34,7 +34,8 @@
     "end_silence_seconds": 0.85,
     "initial_wait_seconds": 2.6,
     "max_utterance_seconds": 9.0,
-    "pre_wake_seconds": 1.6
+    "pre_wake_seconds": 1.6,
+    "idle_unload_seconds": 90
   },
   "voice": {
     "tts_voice": "am_michael",
@@ -58,7 +59,9 @@
     "hud_target_fps": 28,
     "suspend_hud_render_when_hidden": true,
     "os_safety_reserve_mb": 3072,
-    "llm_idle_unload_seconds": 120
+    "llm_idle_unload_seconds": 60,
+    "asr_idle_unload_seconds": 90,
+    "tts_idle_unload_seconds": 90
   },
   "files": {
     "permitted_search_roots": []
