@@ -38,6 +38,17 @@ def collect_runtime_health(
     speaker_detail: str = "Not enrolled / Phase 4",
     asr_active: bool = False,
     asr_detail: str = "Not loaded / Phase 5",
+    llm_active: bool = False,
+    llm_detail: str = "Unloaded / Phase 6",
+    tts_active: bool = False,
+    tts_detail: str = "Not loaded / Phase 7",
+    tts_label: str = "Male TTS (Kokoro-82M)",
+    app_control_active: bool = False,
+    app_control_detail: str = "App launch & UIA Phase 8",
+    local_ai_active: bool = False,
+    local_ai_detail: str = "Not implemented yet",
+    firewall_enforced: bool = False,
+    firewall_detail: str = "Not enforced (design-only local policy)",
 ) -> List[ComponentStatus]:
     """Return real module readiness without fabricating unimplemented phases."""
     return [
@@ -55,9 +66,9 @@ def collect_runtime_health(
         ComponentStatus("Wake-Word Detector (KWS)", wake_active, "Phase 3", wake_detail),
         ComponentStatus("Owner Voice Verification", speaker_active, "Phase 4", speaker_detail),
         ComponentStatus("Local ASR (Whisper base.en)", asr_active, "Phase 5", asr_detail),
-        ComponentStatus("Optional LLM (Qwen3-0.6B)", False, "Phase 6", "Unloaded / Phase 6"),
-        ComponentStatus("Male TTS (Kokoro-82M)", False, "Phase 7", "Not loaded / Phase 7"),
-        ComponentStatus("Windows Action Execution", False, "Phase 8", "Read-only registry scan"),
-        ComponentStatus("Local AI Loopback Upload", False, "Phase 9", "Not implemented yet"),
-        ComponentStatus("Firewall Isolation Rule", False, "Phase 10", "Not enforced (design-only local policy)"),
+        ComponentStatus("Optional LLM (Qwen3-0.6B)", llm_active, "Phase 6", llm_detail),
+        ComponentStatus(tts_label, tts_active, "Phase 7", tts_detail),
+        ComponentStatus("Windows Action Execution", app_control_active, "Phase 8", app_control_detail),
+        ComponentStatus("Local AI Loopback Upload", local_ai_active, "Phase 9", local_ai_detail),
+        ComponentStatus("Firewall Isolation Rule", firewall_enforced, "Phase 10", firewall_detail),
     ]
