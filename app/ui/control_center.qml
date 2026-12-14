@@ -199,7 +199,7 @@ Window {
                     }
 
                     StatusPill {
-                        text: "PHASE 2 AUDIO"
+                        text: "PHASE 3 WAKE WORD"
                         tone: "amber"
                     }
 
@@ -364,9 +364,15 @@ Window {
                             }
                             MetricRow {
                                 label: "Wake-Word Monitor (\"Hey Noryx\")"
-                                value: "NOT ACTIVE (Phase 3)"
-                                valueColor: "#8F9BAD"
-                                note: "Sherpa-ONNX 3.3M KWS attaches in Phase 3"
+                                value: noryx.currentState === "WAKE_DETECTED"
+                                       ? ("TRIGGERED (" + noryx.lastWakeKeyword + " · " + noryx.wakeEventLatencyMs.toFixed(1) + " ms)")
+                                       : (noryx.wakeMonitoring
+                                          ? ("MONITORING (1 CPU Thread · Count: " + noryx.wakeCount + ")")
+                                          : (noryx.wakeLoaded ? "SUSPENDED (" + noryx.wakeStatusText + ")" : ("UNLOADED (" + noryx.wakeStatusText + ")")))
+                                valueColor: noryx.currentState === "WAKE_DETECTED"
+                                            ? "#F7CB6B"
+                                            : (noryx.wakeMonitoring ? "#75C694" : "#8F9BAD")
+                                note: "Any speaker triggers WAKE_DETECTED. Owner verification unlocks in Phase 4."
                             }
                             MetricRow {
                                 label: "Owner Voice Profile"
@@ -376,9 +382,11 @@ Window {
                             }
                             MetricRow {
                                 label: "Local Speech & Language Models"
-                                value: "UNLOADED (Phases 3-7)"
+                                value: noryx.wakeLoaded
+                                       ? "KWS INT8 LOADED · ASR / LLM / TTS UNLOADED (Phases 4-7)"
+                                       : "UNLOADED (Phases 3-7)"
                                 valueColor: "#8F9BAD"
-                                note: "Zipformer ASR, Qwen3-0.6B, and Kokoro-82M are not loaded"
+                                note: "No ASR or LLM runs continuously during standby; Zipformer ASR/Qwen3/Kokoro unlock in Phases 5-7"
                             }
                             MetricRow {
                                 label: "Current Task"
@@ -621,10 +629,14 @@ Window {
                                 note: noryx.hotkeyStatus
                             }
                             MetricRow {
-                                label: "Configured Wake Phrase"
-                                value: noryx.wakePhrase
-                                valueColor: "#F5B84B"
-                                note: "Sherpa-ONNX GigaSpeech 3.3M KWS unlocks in Phase 3"
+                                label: "Wake-Word Detector (\"Hey Noryx\")"
+                                value: noryx.wakeLoaded
+                                       ? ((noryx.wakeMonitoring ? "MONITORING" : "SUSPENDED") + " · Detections: " + noryx.wakeCount + " (Last: " + noryx.lastWakeTime + ")")
+                                       : ("Unavailable: " + noryx.wakeStatusText)
+                                valueColor: noryx.currentState === "WAKE_DETECTED"
+                                            ? "#F7CB6B"
+                                            : (noryx.wakeMonitoring ? "#75C694" : (noryx.wakeLoaded ? "#B4BECC" : "#DF7D6C"))
+                                note: "Sherpa-ONNX GigaSpeech 3.3M INT8 (1 CPU thread) · Any speaker active; owner verification unlocks in Phase 4"
                             }
                             MetricRow {
                                 label: "Owner Voice Verification"
@@ -926,8 +938,9 @@ Window {
                             }
                             MetricRow {
                                 label: "Model Residency"
-                                value: "KWS: Unloaded · Speaker: Unloaded · ASR: Unloaded · LLM: Unloaded · TTS: Unloaded"
-                                valueColor: "#8F9BAD"
+                                value: (noryx.wakeLoaded ? "KWS: Loaded (INT8 · 1 thread)" : "KWS: Unloaded")
+                                       + " · Speaker: Unloaded · ASR: Unloaded · LLM: Unloaded · TTS: Unloaded"
+                                valueColor: noryx.wakeLoaded ? "#F5B84B" : "#8F9BAD"
                                 showSeparator: false
                             }
                         }
@@ -1059,21 +1072,30 @@ Window {
                             }
                         }
 
-                        // Pipeline Latency Placeholder (Honest)
+                        // Pipeline Latencies (Honest per-phase readiness)
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.leftMargin: 24
                             Layout.rightMargin: 24
                             spacing: 0
                             Text {
-                                text: "PIPELINE LATENCIES (PENDING PHASES 3-8)"
+                                text: "PIPELINE LATENCIES (PHASE 3 LIVE · PHASES 4-8 PENDING)"
                                 color: "#8793A4"
                                 font.family: "Consolas"
                                 font.pixelSize: 11
                                 Layout.bottomMargin: 6
                             }
                             Rectangle { Layout.fillWidth: true; height: 1; color: "#1E2634" }
-                            MetricRow { label: "Wake / Speaker / ASR / LLM / Action / TTS"; value: "Not measured (Phase 1)"; valueColor: "#8F9BAD"; showSeparator: false }
+                            MetricRow {
+                                label: "Wake-Word Detection (KWS INT8 · 1 Thread)"
+                                value: noryx.wakeLoaded
+                                       ? ("Frame avg: " + noryx.wakeAvgDecodeMs.toFixed(2) + " ms  |  Hits: " + noryx.wakeCount
+                                          + (noryx.wakeCount > 0 ? ("  |  Last trigger dispatch: " + noryx.wakeEventLatencyMs.toFixed(2) + " ms") : ""))
+                                       : "Not loaded"
+                                valueColor: noryx.wakeLoaded ? "#75C694" : "#8F9BAD"
+                                note: "Continuous 30 ms standby chunk decode latency & end-of-phrase event dispatch"
+                            }
+                            MetricRow { label: "Speaker / ASR / LLM / Action / TTS"; value: "Not measured (Phases 4-8 pending)"; valueColor: "#8F9BAD"; showSeparator: false }
                         }
 
                         // Event Log

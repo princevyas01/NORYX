@@ -9,11 +9,12 @@ NORYX is built as a single Windows desktop application with explicit module boun
    - `configuration.py`: Validated local JSON configuration loader (`config/defaults.json`, `config/applications.json`, `config/local_destinations.json`) with `%LOCALAPPDATA%\NORYX` override support.
    - `task_manager.py`: Single-active serial task queue with explicit cancellation tracking.
 
-2. **Audio & Global Hotkey (`app/audio/` — Phase 2):**
+2. **Audio, Wake-Word & Global Hotkey (`app/audio/` — Phases 2–3):**
    - `device_manager.py`: Windows WASAPI microphone input discovery (`AudioDeviceManager`) and read-only Windows OS ConsentStore privacy status inspection (`read_windows_mic_privacy_status`).
    - `audio_buffer.py`: Pre-allocated fixed-capacity 16 kHz mono `float32` circular buffer (`BoundedRingBuffer`, `384,000` bytes / `375.0 KB` = `6.0 s`) that zeroes memory on `clear()` and never writes microphone audio to disk.
-   - `capture.py`: Single shared WASAPI `sounddevice.InputStream` pipeline (`SharedAudioCapture`) opening native rate (`48000 Hz` on laptop mic) -> ultra-lightweight callback (`indata.copy()` into bounded `queue.Queue(maxsize=48)`) -> `NoryxAudioConsumer` thread -> single defined `StreamingResampler` (`16000 Hz` mono `float32`) -> `BoundedRingBuffer` -> throttled ~25 Hz RMS/dBFS UI telemetry and disconnect health monitor.
-   - `hotkey.py`: Windows-native `RegisterHotKey` (`Ctrl+Alt+M`, ID `0x4E52`, `MOD_NOREPEAT`) with `QAbstractNativeEventFilter` (`GlobalHotkeyManager`). Muting closes NORYX's own capture stream and discards buffered audio without modifying Windows global OS microphone privacy settings.
+   - `capture.py`: Single shared WASAPI `sounddevice.InputStream` pipeline (`SharedAudioCapture`) opening native rate (`48000 Hz` on laptop mic) -> ultra-lightweight callback (`indata.copy()` into bounded `queue.Queue(maxsize=48)`) -> `NoryxAudioConsumer` thread -> single defined `StreamingResampler` (`16000 Hz` mono `float32`) -> `BoundedRingBuffer` -> ~25 Hz RMS/dBFS telemetry + non-blocking PCM sink (`enqueue_audio`).
+   - `wake_word.py`: Phase 3 continuous CPU KWS (`WakeWordDetector`) backed by `sherpa-onnx` (`sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` INT8, `1` thread, `THREAD_PRIORITY_BELOW_NORMAL`, `config/hey_noryx_keywords.txt`, `score=1.2`, `threshold=0.22`). Moves `IDLE -> WAKE_DETECTED` and does not execute commands or claim owner-only verification prior to Phase 4.
+   - `hotkey.py`: Windows-native `RegisterHotKey` (`Ctrl+Alt+M`, ID `0x4E52`, `MOD_NOREPEAT`) with `QAbstractNativeEventFilter` (`GlobalHotkeyManager`). Muting closes NORYX's own capture stream, suspends KWS, and discards buffered audio without modifying Windows global OS microphone privacy settings.
 
 3. **Interface & Holographic Visual Entity (`app/ui/`):**
    - `holo_entity.py`: Procedural 3D golden holographic sphere (`QQuickPaintedItem`, `RenderTarget.Image`) using internal `float32` HDR-style additive compositing tone-mapped to an 8-bit SDR surface, driven directly by `animation_controller.py`, real state transitions, and measured microphone energy (during `LISTENING`).

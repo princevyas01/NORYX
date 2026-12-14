@@ -32,6 +32,8 @@ def collect_runtime_health(
     mic_detail: str = "Stopped",
     hotkey_registered: bool = False,
     hotkey_detail: str = "Not registered",
+    wake_active: bool = False,
+    wake_detail: str = "Not implemented yet",
 ) -> List[ComponentStatus]:
     """Return real module readiness without fabricating unimplemented phases."""
     return [
@@ -46,7 +48,7 @@ def collect_runtime_health(
         ComponentStatus("Resource Metrics (psutil)", True, "Phase 1", "Active"),
         ComponentStatus("Microphone Capture (WASAPI)", mic_active, "Phase 2", mic_detail),
         ComponentStatus("Global Hotkey (Ctrl+Alt+M)", hotkey_registered, "Phase 2", hotkey_detail),
-        ComponentStatus("Wake-Word Detector (KWS)", False, "Phase 3", "Not implemented yet"),
+        ComponentStatus("Wake-Word Detector (KWS)", wake_active, "Phase 3", wake_detail),
         ComponentStatus("Owner Voice Verification", False, "Phase 4", "Not enrolled / Phase 4"),
         ComponentStatus("Streaming ASR (Zipformer)", False, "Phase 5", "Not loaded / Phase 5"),
         ComponentStatus("Optional LLM (Qwen3-0.6B)", False, "Phase 6", "Unloaded / Phase 6"),

@@ -1,14 +1,20 @@
 {
   "application": {
     "name": "NORYX",
-    "version": "0.1.0-phase1",
+    "version": "0.3.0-phase3",
     "local_only": true,
     "diagnostic_audio_capture": false
   },
   "wake": {
     "phrase": "Hey Noryx",
+    "model_dir": "models/wake/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01",
+    "keywords_file": "config/hey_noryx_keywords.txt",
+    "use_int8": true,
     "threads": 1,
-    "threshold": 0.5
+    "keywords_score": 1.2,
+    "threshold": 0.22,
+    "cooldown_seconds": 1.8,
+    "hold_state_ms": 1400
   },
   "voice": {
     "tts_voice": "am_michael",

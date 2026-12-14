@@ -17,6 +17,7 @@ from app.audio.audio_buffer import BoundedRingBuffer
 from app.audio.capture import SharedAudioCapture
 from app.audio.device_manager import AudioDeviceManager
 from app.audio.hotkey import GlobalHotkeyManager
+from app.audio.wake_word import WakeWordConfig, WakeWordDetector
 from app.core.configuration import ConfigManager
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine
@@ -38,6 +39,7 @@ class NoryxRuntime:
     hud_window: QQuickWindow
     hotkey_manager: GlobalHotkeyManager
     audio_capture: SharedAudioCapture
+    wake_detector: WakeWordDetector
 
 
 def create_runtime(
@@ -46,6 +48,7 @@ def create_runtime(
     enable_tray: bool = True,
     enable_audio: bool = True,
     enable_hotkey: bool = True,
+    enable_wake: bool = True,
 ) -> NoryxRuntime:
     """Create and wire the full NORYX PySide6 runtime."""
     os.environ.setdefault("QSG_RHI_BACKEND", os.environ.get("NORYX_RHI_BACKEND", "d3d11"))
@@ -91,6 +94,19 @@ def create_runtime(
         ring_buffer=ring_buffer,
         target_samplerate=int(audio_cfg.get("sample_rate_hz", 16000)),
     )
+    wake_cfg = config.defaults.get("wake", {})
+    wake_config = WakeWordConfig(
+        phrase=str(wake_cfg.get("phrase", "Hey Noryx")),
+        model_dir=project_root / str(wake_cfg.get("model_dir", "models/wake/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")),
+        keywords_file=project_root / str(wake_cfg.get("keywords_file", "config/hey_noryx_keywords.txt")),
+        use_int8=bool(wake_cfg.get("use_int8", True)),
+        num_threads=int(wake_cfg.get("threads", 1)),
+        keywords_score=float(wake_cfg.get("keywords_score", 1.2)),
+        keywords_threshold=float(wake_cfg.get("threshold", 0.22)),
+        cooldown_seconds=float(wake_cfg.get("cooldown_seconds", 1.8)),
+        sample_rate=int(audio_cfg.get("sample_rate_hz", 16000)),
+    )
+    wake_detector = WakeWordDetector(wake_config)
 
     controller = NoryxController(
         config=config,
@@ -101,6 +117,7 @@ def create_runtime(
         logger=logger,
         device_manager=device_manager,
         audio_capture=audio_capture,
+        wake_detector=wake_detector if enable_wake else None,
     )
 
     engine = QQmlApplicationEngine()
@@ -173,4 +190,5 @@ def create_runtime(
         hud_window=hud_win,
         hotkey_manager=hotkey_mgr,
         audio_capture=audio_capture,
+        wake_detector=wake_detector,
     )

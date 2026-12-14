@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
@@ -10,6 +11,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from app.audio.capture import SharedAudioCapture
 from app.audio.device_manager import AudioDeviceInfo, AudioDeviceManager, read_windows_mic_privacy_status
 from app.audio.hotkey import GlobalHotkeyManager
+from app.audio.wake_word import WakeWordDetector
 from app.core.configuration import ConfigManager
 from app.core.event_bus import EventBus
 from app.core.state_machine import AssistantState, StateMachine, SubActivity
@@ -30,6 +32,7 @@ class NoryxController(QObject):
     logsChanged = Signal()
     audioInfoChanged = Signal()
     audioLevelChanged = Signal()
+    wakeInfoChanged = Signal()
     controlCenterRequested = Signal()
     shutdownRequested = Signal()
 
@@ -43,6 +46,7 @@ class NoryxController(QObject):
         logger: DiagnosticLogger,
         device_manager: Optional[AudioDeviceManager] = None,
         audio_capture: Optional[SharedAudioCapture] = None,
+        wake_detector: Optional[WakeWordDetector] = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -54,6 +58,7 @@ class NoryxController(QObject):
         self._logger = logger
         self._device_manager = device_manager
         self._capture = audio_capture
+        self._wake = wake_detector
         self._hotkey: Optional[GlobalHotkeyManager] = None
 
         self._holo_item: HoloEntityItem | None = None
@@ -74,6 +79,18 @@ class NoryxController(QObject):
         self._hotkey_registered = False
         self._hotkey_status = "Pending registration"
 
+        # Live Phase 3 wake-word state
+        self._wake_count = 0
+        self._last_wake_keyword = ""
+        self._last_wake_time = "None yet"
+        self._wake_decode_ms = 0.0
+        self._wake_event_latency_ms = 0.0
+        self._wake_status_text = "Unloaded"
+        self._wake_model_error = ""
+        self._wake_hold_timer = QTimer(self)
+        self._wake_hold_timer.setSingleShot(True)
+        self._wake_hold_timer.timeout.connect(self._complete_wake_hold)
+
         self._snapshot = self._metrics.snapshot()
         self._sm.stateChanged.connect(self._on_state_changed)
 
@@ -82,12 +99,17 @@ class NoryxController(QObject):
             self._capture.captureStateChanged.connect(self._on_capture_state_changed)
             self._capture.deviceError.connect(self._on_audio_error)
 
+        if self._wake is not None:
+            self._wake.wakeDetected.connect(self._on_wake_detected)
+            self._wake.wakeStatusChanged.connect(self._on_wake_status_changed)
+            self._wake.wakeError.connect(self._on_wake_error)
+
         self._metrics_timer = QTimer(self)
         self._metrics_timer.setInterval(1000)
         self._metrics_timer.timeout.connect(self._refresh_metrics)
         self._metrics_timer.start()
 
-        self._log("INFO", "Shell", "NORYX initialized (Phase 2 audio foundation attached)")
+        self._log("INFO", "Shell", "NORYX initialized (Phase 3 wake-word pipeline ready)")
 
     def attach_holo_item(self, item: HoloEntityItem | None) -> None:
         self._holo_item = item
@@ -107,7 +129,7 @@ class NoryxController(QObject):
         self._hotkey.register()
 
     def initialize_audio(self) -> None:
-        """Enumerate WASAPI devices and open the single shared capture stream."""
+        """Enumerate WASAPI devices, open the shared capture stream, and start KWS."""
         self.refreshAudioDevices(refresh_portaudio=False)
         if self._capture is None:
             return
@@ -118,6 +140,16 @@ class NoryxController(QObject):
                 "Audio",
                 f"Started 16 kHz mono pipeline from '{self._active_device_name}' ({self._active_native_rate} Hz native)",
             )
+            if self._wake is not None:
+                if self._wake.start(monitoring=True):
+                    self._capture.set_pcm_sink(self._wake.enqueue_audio)
+                    self._log(
+                        "INFO",
+                        "Wake",
+                        f"Loaded KWS INT8 model (1 CPU thread) for '{self.wakePhrase}' [Any speaker — Phase 4 verification pending]",
+                    )
+                else:
+                    self._log("WARNING", "Wake", self._wake_model_error or "Wake-word detector failed to load")
         else:
             self._sm.transition(AssistantState.MICROPHONE_OFF, "Microphone unavailable on startup")
 
@@ -152,6 +184,7 @@ class NoryxController(QObject):
         self._active_native_rate = native_sr
         if dev_idx >= 0:
             self._active_device_index = dev_idx
+        self._sync_wake_monitoring()
         self.audioInfoChanged.emit()
 
     @Slot(str)
@@ -161,6 +194,75 @@ class NoryxController(QObject):
         if self._sm.current_state != AssistantState.MICROPHONE_OFF:
             self._sm.transition(AssistantState.MICROPHONE_OFF, reason)
         self.audioInfoChanged.emit()
+
+    def _sync_wake_monitoring(self) -> None:
+        if self._wake is None or not self._wake.is_loaded:
+            return
+        should_monitor = (
+            self._mic_capturing
+            and not self._sm.is_preview_active
+            and self._sm.current_state in {AssistantState.IDLE, AssistantState.LISTENING}
+        )
+        reason = ""
+        if not should_monitor:
+            if not self._mic_capturing or self._sm.current_state == AssistantState.MICROPHONE_OFF:
+                reason = "Suspended (Microphone stopped)"
+            elif self._sm.current_state == AssistantState.PAUSED:
+                reason = "Suspended (Paused)"
+            elif self._sm.current_state == AssistantState.WAKE_DETECTED:
+                reason = "Wake triggered (holding state)"
+            else:
+                reason = f"Suspended ({self._sm.current_state.value})"
+        self._wake.set_monitoring(should_monitor, reason=reason)
+        self.wakeInfoChanged.emit()
+
+    @Slot(bool, str)
+    def _on_wake_status_changed(self, _monitoring: bool, detail: str) -> None:
+        self._wake_status_text = detail
+        self.wakeInfoChanged.emit()
+
+    @Slot(str)
+    def _on_wake_error(self, reason: str) -> None:
+        self._wake_model_error = reason
+        self._wake_status_text = reason
+        self._log("ERROR", "Wake", reason)
+        self.wakeInfoChanged.emit()
+
+    @Slot(str, float, float)
+    def _on_wake_detected(self, keyword: str, decode_ms: float, event_latency_ms: float) -> None:
+        if self._sm.is_preview_active or not self._mic_capturing:
+            return
+        if self._sm.current_state not in {AssistantState.IDLE, AssistantState.LISTENING}:
+            return
+
+        self._wake_count += 1
+        self._last_wake_keyword = keyword
+        self._last_wake_time = datetime.now().strftime("%H:%M:%S")
+        self._wake_decode_ms = decode_ms
+        self._wake_event_latency_ms = event_latency_ms
+        self._log(
+            "INFO",
+            "Wake",
+            f"Detected '{self.wakePhrase}' ({keyword}) · decode={decode_ms:.2f} ms, dispatch={event_latency_ms:.2f} ms [Any speaker — Phase 4 pending]",
+        )
+        self._sm.transition(
+            AssistantState.WAKE_DETECTED,
+            f"Wake phrase detected ({keyword}) — Phase 4 speaker verification pending",
+        )
+        hold_ms = int(self._config.defaults.get("wake", {}).get("hold_state_ms", 1400))
+        self._wake_hold_timer.start(max(300, hold_ms))
+        self.wakeInfoChanged.emit()
+        self.metricsChanged.emit()
+
+    @Slot()
+    def _complete_wake_hold(self) -> None:
+        if self._sm.is_preview_active:
+            return
+        if self._sm.current_state == AssistantState.WAKE_DETECTED:
+            self._sm.transition(
+                AssistantState.IDLE,
+                "Wake standby active (Any speaker — Phase 4 verification pending)",
+            )
 
     @Slot(str, str, str, str)
     def _on_state_changed(self, state: str, previous: str, sub: str, reason: str) -> None:
@@ -176,6 +278,9 @@ class NoryxController(QObject):
                 self._holo_item.setAudioEnergy(0.0)
                 self._holo_item.setTtsAmplitude(0.0)
 
+        if state in {AssistantState.MICROPHONE_OFF.value, AssistantState.PAUSED.value}:
+            self._wake_hold_timer.stop()
+        self._sync_wake_monitoring()
         self._bus.stateChanged.emit(state, previous, sub, reason)
         self.stateInfoChanged.emit()
 
@@ -228,7 +333,48 @@ class NoryxController(QObject):
 
     @Property(str, constant=True)
     def phaseBanner(self) -> str:
-        return "Phase 2 Active: Shared WASAPI 16 kHz Audio Pipeline & Ctrl+Alt+M — Speech models unlock in Phases 3-7"
+        return "Phase 3 Active: Local 16 kHz WASAPI + 'Hey Noryx' Wake Detector (Any speaker — Owner verification unlocks in Phase 4)"
+
+    # --- Wake-Word Properties ---
+    @Property(bool, notify=wakeInfoChanged)
+    def wakeLoaded(self) -> bool:
+        return self._wake is not None and self._wake.is_loaded
+
+    @Property(bool, notify=wakeInfoChanged)
+    def wakeMonitoring(self) -> bool:
+        return self._wake is not None and self._wake.is_monitoring
+
+    @Property(int, notify=wakeInfoChanged)
+    def wakeCount(self) -> int:
+        return self._wake_count
+
+    @Property(str, notify=wakeInfoChanged)
+    def lastWakeKeyword(self) -> str:
+        return self._last_wake_keyword
+
+    @Property(str, notify=wakeInfoChanged)
+    def lastWakeTime(self) -> str:
+        return self._last_wake_time
+
+    @Property(float, notify=wakeInfoChanged)
+    def wakeDecodeMs(self) -> float:
+        return self._wake_decode_ms
+
+    @Property(float, notify=metricsChanged)
+    def wakeAvgDecodeMs(self) -> float:
+        return self._wake.avg_decode_ms if self._wake is not None else 0.0
+
+    @Property(float, notify=wakeInfoChanged)
+    def wakeEventLatencyMs(self) -> float:
+        return self._wake_event_latency_ms
+
+    @Property(str, notify=wakeInfoChanged)
+    def wakeStatusText(self) -> str:
+        return self._wake_status_text
+
+    @Property(str, notify=wakeInfoChanged)
+    def wakeModelError(self) -> str:
+        return self._wake_model_error
 
     @Property(float, notify=stateInfoChanged)
     def previewSignalLevel(self) -> float:
@@ -372,9 +518,17 @@ class NoryxController(QObject):
                 if not ok:
                     self._sm.transition(AssistantState.MICROPHONE_OFF, self._last_audio_error or "Microphone unavailable")
                     return
+                if self._wake is not None:
+                    if not self._wake.is_loaded:
+                        self._wake.start(monitoring=False)
+                    if self._wake.is_loaded:
+                        self._capture.set_pcm_sink(self._wake.enqueue_audio)
             self._sm.transition(AssistantState.IDLE, "NORYX microphone capture resumed")
             self._log("INFO", "Mic", f"Resumed NORYX WASAPI capture on '{self._active_device_name}'")
         else:
+            self._wake_hold_timer.stop()
+            if self._wake is not None:
+                self._wake.set_monitoring(False, reason="Suspended (Microphone muted)")
             if self._capture is not None:
                 self._capture.stop(clear_buffer=True)
             self._sm.transition(
@@ -382,6 +536,17 @@ class NoryxController(QObject):
                 "NORYX capture stopped & temporary buffer discarded (OS global mic unaffected)",
             )
             self._log("INFO", "Mic", "Stopped NORYX capture stream and cleared in-memory audio buffer")
+        self.metricsChanged.emit()
+
+    @Slot()
+    def resetWakeStats(self) -> None:
+        """Reset displayed wake-word test counters without reloading the model."""
+        self._wake_count = 0
+        self._last_wake_keyword = ""
+        self._last_wake_time = "None yet"
+        self._wake_decode_ms = 0.0
+        self._wake_event_latency_ms = 0.0
+        self.wakeInfoChanged.emit()
         self.metricsChanged.emit()
 
     @Slot(int)
@@ -443,7 +608,12 @@ class NoryxController(QObject):
 
     def shutdown(self) -> None:
         self._metrics_timer.stop()
+        self._wake_hold_timer.stop()
         self._metrics.set_hud_rendering_active(False)
+        if self._capture is not None:
+            self._capture.set_pcm_sink(None)
+        if self._wake is not None:
+            self._wake.stop()
         if self._hotkey is not None:
             self._hotkey.unregister()
         if self._capture is not None:
@@ -495,6 +665,12 @@ class NoryxController(QObject):
     # --- Structured List Models for QML ---
     @Property(list, notify=hudVisibilityChanged)
     def healthItems(self) -> List[Dict[str, Any]]:
+        wake_active = self._wake is not None and self._wake.is_loaded
+        wake_detail = (
+            self._wake_status_text
+            if wake_active
+            else (self._wake_model_error or "Not started")
+        )
         return [
             asdict(item)
             for item in collect_runtime_health(
@@ -503,6 +679,8 @@ class NoryxController(QObject):
                 mic_detail=f"Active ({self._active_device_name})" if self._mic_capturing else "Stopped",
                 hotkey_registered=self._hotkey_registered,
                 hotkey_detail=self._hotkey_status,
+                wake_active=wake_active,
+                wake_detail=wake_detail,
             )
         ]
 
@@ -539,6 +717,7 @@ class NoryxController(QObject):
     def permittedOperations(self) -> List[Dict[str, str]]:
         return [
             {"name": "Hard Mute & Hotkey Microphone Control (Ctrl+Alt+M)", "phase": "Active (Phase 2)"},
+            {"name": "Local Wake-Word Monitor ('Hey Noryx' — Any Speaker)", "phase": "Active (Phase 3)"},
             {"name": "Launch Whitelisted Local Applications", "phase": "Phase 8"},
             {"name": "Switch, Minimise, Maximise, Close Windows (UIA)", "phase": "Phase 8"},
             {"name": "Search Permitted Local Folders", "phase": "Phase 8"},

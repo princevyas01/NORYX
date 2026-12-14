@@ -1,10 +1,10 @@
-# Model Selection & Licences (Phase 0 Audit)
+# Model Selection & Licences (Phase 3 Verified)
 
-All model weights remain **uninstalled during Phase 1** and will be acquired only in their respective approved phases with SHA-256 verification.
+Only Phase 3 wake-word weights are installed locally with SHA-256 verification; Phase 4–7 models remain **uninstalled**.
 
-| Role | Model | Upstream Source | Size | Declared Licence & Notes |
+| Role | Model | Upstream Source | Size | SHA-256 / Declared Licence & Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Wake Word (Phase 3) | `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` | `k2-fsa/sherpa-onnx` (`kws-models`) | `17,626,723` B (`16.8 MiB`) | Code `Apache-2.0`; trained on GigaSpeech without an explicit weights license file in the release archive (personal local use clear; commercial redistribution requires upstream review). |
+| Wake Word (Phase 3 — Installed) | `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` (INT8 runtime) | `k2-fsa/sherpa-onnx` (`kws-models`) | `17,626,723` B (`16.8 MiB`) | SHA-256 `f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a`; Model `README.md` metadata declares `Apache License 2.0`, trained on GigaSpeech XL. |
 | Speaker Embedding (Phase 4) | `wespeaker_en_voxceleb_resnet34_LM.onnx` | `k2-fsa/sherpa-onnx` (`speaker-recongition-models`) | `26,530,589` B (`25.3 MiB`) | Code `Apache-2.0`; VoxCeleb dataset heritage (`CC-BY-4.0` attribution required). |
 | VAD (Phase 5) | `silero_vad_v5.onnx` / `silero_vad.onnx` | `snakers4/silero-vad` / `k2-fsa/sherpa-onnx` | `2,313,101` B (`2.2 MiB`) | `MIT`. |
 | Streaming ASR (Phase 5) | `sherpa-onnx-streaming-zipformer-en-20M-2023-02-17` (INT8) | `k2-fsa/sherpa-onnx` (`asr-models`) | `127,887,156` B (`122.0 MiB` archive) | `Apache-2.0`. |

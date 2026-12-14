@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import gc
 from pathlib import Path
 import time
 from typing import Any
@@ -145,8 +146,10 @@ def test_real_capture_mute_discard_and_repeated_cycles() -> None:
         runtime.tray.hide()
         runtime.control_window.close()
         runtime.hud_window.close()
+        runtime.engine.clearComponentCache()
         runtime.engine.deleteLater()
         _pump_events(40)
+        gc.collect()
 
 
 def test_global_hotkey_when_control_center_unfocused() -> None:
@@ -199,6 +202,10 @@ def test_global_hotkey_when_control_center_unfocused() -> None:
         runtime.tray.hide()
         runtime.control_window.close()
         runtime.hud_window.close()
+        runtime.engine.clearComponentCache()
+        runtime.engine.deleteLater()
+        _pump_events(40)
+        gc.collect()
 
 
 def test_device_disconnect_and_invalid_device_recovery() -> None:

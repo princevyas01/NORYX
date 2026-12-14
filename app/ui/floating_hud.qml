@@ -139,9 +139,15 @@ Window {
                               ? "Diagnostics visual preview"
                               : (noryx.micMuted
                                  ? "NORYX muted (OS unchanged)"
-                                 : (noryx.micCapturing
-                                    ? "Phase 2 · WASAPI 16 kHz"
-                                    : "Phase 2 · Mic capture inactive"))
+                                 : (noryx.currentState === "WAKE_DETECTED"
+                                    ? "Recognised: Hey Noryx"
+                                    : (noryx.paused
+                                       ? "Wake monitor paused"
+                                       : (noryx.wakeMonitoring
+                                          ? "Wake monitor: Hey Noryx"
+                                          : (noryx.micCapturing
+                                             ? "Phase 3 · WASAPI 16 kHz"
+                                             : "Phase 3 · Mic capture off")))))
                         color: noryx.micMuted ? "#D97B6C" : "#6C7788"
                         font.family: "Segoe UI"
                         font.pixelSize: 11

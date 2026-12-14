@@ -156,7 +156,7 @@ class SharedAudioCapture(QObject):
         self._xrun_count = 0
         self._dropped_frames = 0
         self._last_energy_emit = 0.0
-        self._energy_callbacks: list[Callable[[float], None]] = []
+        self._pcm_sink: Optional[Callable[[np.ndarray], None]] = None
 
     @property
     def is_capturing(self) -> bool:
@@ -188,6 +188,10 @@ class SharedAudioCapture(QObject):
     def set_selected_device_index(self, device_index: Optional[int]) -> None:
         with self._lifecycle_lock:
             self._selected_device_index = device_index
+
+    def set_pcm_sink(self, callback: Optional[Callable[[np.ndarray], None]]) -> None:
+        """Attach a single non-blocking 16 kHz mono float32 frame consumer (e.g. KWS)."""
+        self._pcm_sink = callback
 
     def _open_stream_for_device(self, dev: AudioDeviceInfo) -> tuple[sd.InputStream, int, int]:
         """Try opening native WASAPI rate & channels without fragile conversions."""
@@ -390,6 +394,9 @@ class SharedAudioCapture(QObject):
                 continue
 
             self._ring_buffer.write(mono_16k)
+            sink = self._pcm_sink
+            if sink is not None:
+                sink(mono_16k)
 
             # Measured energy metrics (throttled ~25 Hz for UI/HUD responsiveness)
             now = time.perf_counter()

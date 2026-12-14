@@ -26,3 +26,16 @@ Side-by-side workload: Antigravity (`20` procs, `3,128.8 MB` RSS) + isolated Chr
 - **Incremental Working Set (`IDLE`):** `+17.5 MB` (`226.1 MB` -> `243.6 MB`, well inside `< 350 MB` idle budget).
 - **Incremental Audio Buffer Allocation:** Fixed `0.375 MB` (`375.0 KB`), zero dynamic growth, zeroed immediately upon mute or shutdown.
 - **Shutdown Verification (Active Stream -> `shutdown()`):** `cap._stream is None`, `ring_buffer.available_samples == 0`, `NoryxAudioConsumer` thread stopped (`is_alive() == False`), Win32 `Ctrl+Alt+M` hotkey unregistered (`is_registered == False`).
+
+## Phase 3 (Wake-Word Standby: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` INT8, `1` CPU Thread)
+Side-by-side workload: Antigravity (`20` procs, `3,116.8 MB` RSS) + isolated Chrome (`11` procs, `656.3 MB` RSS) + isolated VS Code (`5` procs, `583.4 MB` RSS).
+
+| Condition | NORYX Working Set | NORYX Private Bytes *(Committed)* | NORYX CPU % | Avg 30 ms KWS Frame Decode | System Available RAM | HUD FPS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Standby `IDLE` (KWS Monitoring Active) | `295.7–295.8 MB` (`307.2 MB` standalone) | `829.2 MB` | `2.5%–3.0%` (`1.9%` standalone) | `1.33 ms` | `0.75 / 15.37 GB` | `27.2 FPS` (`28.5 FPS` standalone) |
+| Post Acoustic Detection & Tab Inspection | `327.0 MB` *(post triggers + `grabWindow`)* | `860.0 MB` | `2.8%` | `1.33 ms` | `0.82 / 15.37 GB` | `26.0 FPS` |
+
+- **KWS Calibration (`keywords_score=1.2`, `keywords_threshold=0.22`, `7` BPE spellings for `@HEY_NORYX`):**
+  - **Offline SAPI Waveform Corpus (`36` utterances + `15 dB`/`10 dB` noise):** `13/14` clean positives (`92.9%` overall / `100%` natural pronunciation — only non-natural Hazel UK literal spelling miss), `13/14` at `15 dB` SNR, `0/22` false accepts across confusables, and `0` false triggers across `40+ s` continuous clean/noisy negative speech streams.
+  - **Live Speaker-to-WASAPI-Microphone Trials (`Zenbook speakers -> Microphone Array`):** `3/5` positive phrases triggered (`norm_david`, `cmd_david`, `norm_zira`, `decode=11.69–14.66 ms`, `event_dispatch=11.85–14.76 ms`), while `soft_david` (`-36.6 dBFS` room speaker) and `fast_david` (`rate=2`, `-18.8 dBFS` transient speaker distortion) missed acoustically; `0/4` negative acoustic trials triggered (`neg_norah`, `neg_tricks`, `neg_vscode`, `neg_alex`) and `0` quiet-room standby false wakes occurred.
+
