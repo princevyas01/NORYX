@@ -9,6 +9,7 @@ import subprocess
 from typing import List, Optional, Sequence
 
 from app.automation.app_launcher import match_registered_application
+from app.automation.math_engine import extract_math_expression
 from app.core.configuration import ApplicationEntry, LocalAiDestination
 from app.security.policy_engine import PolicyEngine
 
@@ -32,11 +33,17 @@ APPROVED_ACTIONS = frozenset({
     "LOCAL_AI_UPLOAD",
     "CANCEL_UPLOAD",
     "SHOW_SELECTED_DOCUMENT",
+    "PREPARED_EMAIL_HOLD",
     "PREPARE_EMAIL_DRAFT",
+    "CALCULATE",
+    "SCROLL_PAGE",
+    "FIND_IN_PAGE",
     "CANCEL_TASK",
     "MUTE_MICROPHONE",
     "PAUSE_LISTENING",
     "RESUME_LISTENING",
+    "START_CONTINUOUS_LISTENING",
+    "STOP_CONTINUOUS_LISTENING",
     "STOP_SPEAKING",
     "PAUSE_SPEAKING",
     "RESUME_SPEAKING",
@@ -64,7 +71,7 @@ class CommandRouteResult:
 
 
 _OPEN_CMD_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:open|launch|start|bring\s+up)\s+(?:the\s+)?(.+?)(?:\s+now|\s+please)?[\.\!\?]*$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:open\s+up|open|launch|start|run|bring\s+up)\s+(?:the\s+)?(.+?)(?:\s+now|\s+please)?[\.\!\?]*$",
     re.IGNORECASE,
 )
 _SWITCH_CMD_RE = re.compile(
@@ -211,6 +218,27 @@ def _route_system_and_media(norm: str) -> Optional[CommandRouteResult]:
         return CommandRouteResult("MEDIA_CONTROL", True, False, "", target_id="next")
     if any(p in norm for p in ("previous track", "previous song", "last song", "prev track")):
         return CommandRouteResult("MEDIA_CONTROL", True, False, "", target_id="prev")
+
+    # Local UI scrolling & in-page Ctrl+F search on open window
+    amt = "more" if any(w in norm for w in ("more", "lot", "further", "page")) else "normal"
+    if any(p in norm for p in ("scroll to top", "go to top", "top of page", "top of the page")):
+        return CommandRouteResult("SCROLL_PAGE", True, False, "", target_id="top", secondary_target="normal")
+    if any(p in norm for p in ("scroll to bottom", "go to bottom", "bottom of page", "bottom of the page")):
+        return CommandRouteResult("SCROLL_PAGE", True, False, "", target_id="bottom", secondary_target="normal")
+    if norm in {"scroll up", "scroll up more", "scroll up a bit", "page up", "scroll back up"} or norm.startswith("scroll up "):
+        return CommandRouteResult("SCROLL_PAGE", True, False, "", target_id="up", secondary_target=amt)
+    if norm in {"scroll down", "scroll down more", "scroll down a bit", "page down", "scroll further", "scroll"} or norm.startswith("scroll down "):
+        return CommandRouteResult("SCROLL_PAGE", True, False, "", target_id="down", secondary_target=amt)
+
+    m_fip = re.match(
+        r"^(?:please\s+)?(?:find|search)\s+(?:on\s+|in\s+)?(?:this\s+|the\s+)?(?:page|screen|document)\s+(?:for\s+)?(.+)$",
+        norm,
+    ) or re.match(
+        r"^(?:please\s+)?(?:find|search)\s+(.+?)\s+(?:on|in)\s+(?:this\s+|the\s+)?(?:page|screen|document)$",
+        norm,
+    )
+    if m_fip and m_fip.group(1).strip():
+        return CommandRouteResult("FIND_IN_PAGE", True, False, "", target_id=m_fip.group(1).strip())
     return None
 
 
@@ -290,6 +318,29 @@ def route_deterministic_command(
     # Voice & listening controls
     if any(p in norm for p in ("mute your microphone", "mute microphone", "mute mic", "turn off microphone", "microphone off")):
         return CommandRouteResult("MUTE_MICROPHONE", True, False, "Muting microphone.")
+    if any(
+        p in norm
+        for p in (
+            "stop continuous listening",
+            "exit continuous listening",
+            "exit conversation mode",
+            "standby mode",
+            "go to standby",
+        )
+    ):
+        return CommandRouteResult("STOP_CONTINUOUS_LISTENING", True, False, "Returning to standby.")
+    if any(
+        p in norm
+        for p in (
+            "start continuous listening",
+            "continuous listening",
+            "listen continuously",
+            "keep listening",
+            "always listen",
+            "conversation mode",
+        )
+    ):
+        return CommandRouteResult("START_CONTINUOUS_LISTENING", True, False, "Continuous listening enabled.")
     if any(p in norm for p in ("pause listening", "stop listening", "quiet mode")):
         return CommandRouteResult("PAUSE_LISTENING", True, False, "Pausing listening.")
     if any(p in norm for p in ("resume listening", "start listening")):
@@ -358,6 +409,11 @@ def route_deterministic_command(
     # Local recent documents & explicit folder open ("Open my downloads folder" / "Open my NORYX folder")
     if "recent document" in norm or "recent file" in norm:
         return CommandRouteResult("SHOW_RECENT_DOCUMENTS", True, False, "", target_id=(text or "").strip())
+
+    # Safe deterministic arithmetic calculation (also handles "open calculator and calculate ...")
+    math_expr = extract_math_expression(norm)
+    if math_expr:
+        return CommandRouteResult("CALCULATE", True, False, "", target_id=math_expr)
 
     # Direct local AI destination launch OR whitelisted app launch vs explicit folder/file open
     m_open = _OPEN_CMD_RE.match(norm)
@@ -429,7 +485,7 @@ def route_deterministic_command(
         return CommandRouteResult("FIND_FILES", True, False, "", target_id=(text or "").strip())
 
     # Summarisation & question routing indicators -> on-demand Qwen3-0.6B
-    detailed = any(k in norm for k in ("in detail", "detailed explanation", "explain more", "longer answer", "step by step"))
+    detailed = any(k in norm for k in ("in detail", "detailed explanation", "explain more", "longer answer", "step by step", "research"))
     if any(k in norm for k in ("clipboard", "what i copied", "copied text")):
         return CommandRouteResult(
             action="SUMMARISE_CONTEXT",
@@ -440,16 +496,29 @@ def route_deterministic_command(
             detailed_llm=detailed,
             allow_brief_reasoning=False,
         )
-    if norm.startswith("summarise") or norm.startswith("summarize") or "summarise this" in norm or "summarize this" in norm:
+    if any(k in norm for k in ("this page", "the page", "web page", "webpage", "on screen", "on my screen", "active window")) and any(
+        w in norm for w in ("summarize", "summarise", "summary", "explain", "humanize", "humanized", "humanised", "humanizr", "about")
+    ):
         return CommandRouteResult(
             action="SUMMARISE_CONTEXT",
             permitted=True,
             used_llm=True,
             spoken_response="",
+            target_id="__ACTIVE_PAGE__",
             detailed_llm=detailed,
             allow_brief_reasoning=False,
         )
-    if norm.endswith("?") or any(norm.startswith(s) for s in _QUESTION_STARTERS):
+    if norm.startswith("summarise") or norm.startswith("summarize") or "summarise this" in norm or "summarize this" in norm or "summary of" in norm:
+        return CommandRouteResult(
+            action="SUMMARISE_CONTEXT",
+            permitted=True,
+            used_llm=True,
+            spoken_response="",
+            target_id="__ACTIVE_PAGE__",
+            detailed_llm=detailed,
+            allow_brief_reasoning=False,
+        )
+    if norm.startswith("research ") or norm.endswith("?") or any(norm.startswith(s) for s in _QUESTION_STARTERS):
         return CommandRouteResult(
             action="ASK_LOCAL_LLM",
             permitted=True,
@@ -458,6 +527,31 @@ def route_deterministic_command(
             detailed_llm=detailed,
             allow_brief_reasoning=True,
         )
+
+    # Glued command prefix typo (e.g. "openchreome", "openchrome", "opencalculator") or bare app name
+    if len(norm.split()) == 1:
+        m_glued = re.match(r"^(?:open|launch|start)([a-z]{4,})$", norm)
+        if m_glued:
+            matched_g = match_registered_application(m_glued.group(1), applications)
+            if matched_g is not None and matched_g.available:
+                return CommandRouteResult(
+                    action="OPEN_APPLICATION",
+                    permitted=True,
+                    used_llm=False,
+                    spoken_response=f"Opening {matched_g.display_name}.",
+                    target_id=matched_g.id,
+                )
+
+    if len(norm.split()) <= 3:
+        matched_bare = match_registered_application(norm, applications)
+        if matched_bare is not None and matched_bare.available:
+            return CommandRouteResult(
+                action="OPEN_APPLICATION",
+                permitted=True,
+                used_llm=False,
+                spoken_response=f"Opening {matched_bare.display_name}.",
+                target_id=matched_bare.id,
+            )
     return None
 
 
