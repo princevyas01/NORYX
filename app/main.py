@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import signal
@@ -19,6 +20,25 @@ from app.core.paths import get_project_root, get_resource_root, is_frozen
 from app.security.firewall_audit import audit_windows_firewall_isolation
 
 
+def _acquire_single_instance_lock():
+    """Ensure only one live NORYX GUI desktop instance runs at once; surface existing window cleanly."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        mutex = k32.CreateMutexW(None, False, "Local\\NORYX_Desktop_SingleInstance")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            hwnd = u32.FindWindowW(None, "NORYX — Control Center")
+            if hwnd:
+                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                u32.SetForegroundWindow(hwnd)
+            if mutex:
+                k32.CloseHandle(mutex)
+            return None
+        return mutex
+    except Exception:
+        return True
+
+
 def main() -> int:
     args = sys.argv[1:]
     if "--version" in args:
@@ -26,6 +46,11 @@ def main() -> int:
         return 0
 
     smoke_check = "--smoke-check" in args
+    instance_lock = None
+    if not smoke_check and not os.environ.get("NORYX_ALLOW_MULTI_INSTANCE"):
+        instance_lock = _acquire_single_instance_lock()
+        if instance_lock is None:
+            return 0
     qt_args = [sys.argv[0]] + [a for a in args if a != "--smoke-check"]
     runtime = create_runtime(qt_args, enable_tray=not smoke_check)
 
