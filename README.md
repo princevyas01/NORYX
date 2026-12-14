@@ -13,7 +13,8 @@ The whole point of building this was to keep it small, fast, and private. No Ope
 - **Handles simple commands instantly.** Phrases like *"open Chrome"*, *"switch to VS Code"*, *"minimise this window"*, or *"find my project report"* go straight through a deterministic router in well under a millisecond. The LLM isn't even woken up.
 - **Answers questions and handles fuzzy phrasing locally.** If I say something conversational like *"can you bring up the code editor?"* or *"explain what an API is"*, an on-demand `Qwen3-0.6B` model handles it locally and speaks the final answer back.
 - **Speaks with selectable male voices.** From the Control Center I can pick between locally installed `Kyutai Pocket TTS` voices (`george`, `paul`, `michael`, `marius`) and `Kokoro-82M` voices (`bm_george`, `bm_lewis`, `am_michael`, `am_adam`, `am_fenrir`), tweak speed/volume, pause, resume, or cut it off mid-sentence.
-- **Controls Windows apps, windows, and local files.** Launches apps from a validated registry (no `shell=True`), switches/minimises/maximises/restores windows via UI Automation and Win32 APIs, and runs read-only searches across configured folders (Desktop, Documents, Downloads, and added project folders). If multiple files match, it asks instead of guessing.
+- **Controls Windows apps, hardware, windows, and local files.** Discovers Start Menu shortcuts, registry paths, Windows Store apps (`Get-StartApps`), and built-in tools (`Notepad`, `Paint`, `Task Manager`) automatically (no `shell=True`). Also handles system volume & mute (Core Audio COM), screen brightness (WMI), media transport keys, window snapping, desktop screenshots, workstation locking, battery/RAM/disk status, time & date queries, clipboard summaries, and read-only searches across configured folders.
+- **Reliable voice activation & manual trigger.** Works hands-free with `"Hey Noryx"` or directly on demand with `Ctrl+Alt+N` (or right-clicking the floating HUD / clicking **Speak Command** in the Control Center).
 - **Uploads files to verified local AI apps only.** Using an isolated Playwright Chromium context with external DNS and network requests blocked, it can upload a document to a loopback (`127.0.0.1` / `::1`) AI interface—only after live verification and an on-screen confirmation click.
 - **Floats cleanly over the desktop.** The golden holographic particle sphere has a genuinely transparent, cardless window background (`WS_EX_LAYERED`). It reacts to real microphone energy, processing state, task execution, and TTS playback amplitude, and stops rendering completely (`0 FPS`) when hidden.
 - **Gives you a real kill switch.** Pressing `Ctrl+Alt+M` (via Windows `RegisterHotKey`) actually stops the WASAPI capture stream, releases the mic, and zeroes the in-memory audio buffer.
@@ -72,9 +73,9 @@ No Docker, no CUDA, no Ollama, no LangChain, no vector database, no cloud fallba
 Built and tested on an **ASUS Zenbook 14 OLED UX3405MA** (`Intel Core Ultra 5 125H`, `16 GB LPDDR5x`, Windows 11 x64) running alongside Chrome, VS Code, and Antigravity.
 
 Because 16 GB fills up quickly when IDEs and browsers are open:
-- NORYX enforces a **`3072 MB` OS available-RAM reserve** before loading optional LLM or TTS workers. If free memory drops below that, basic deterministic Windows commands still work—only the heavy models pause.
-- `Whisper base.en` unloads automatically after `90 s` idle (reclaiming `~178 MB` RSS in standalone testing) and reloads on demand.
-- `TTS` workers shut down after `90 s` idle (`250 → 0 MB` for Pocket TTS) while keeping short acknowledgements like *"Opening Calculator."* cached in memory for instant replay.
+- NORYX enforces a **`3072 MB` OS available-RAM reserve** by default, with an **Adaptive Memory Mode** toggle in Control Center → Performance that safely uses Windows pagefile commit headroom (`>= 1536 MB` free commit, `>= 256 MB` physical RAM) when heavy desktop apps occupy RAM so `Qwen3-0.6B` and `Kokoro Fenrir` still work on demand.
+- `Whisper base.en` unloads automatically after `90 s` idle and reloads on demand.
+- `TTS` workers (`pocket-tts.exe` or private `runtime/kokoro/noryx-kokoro-worker.exe`) shut down after `90 s` idle while keeping short acknowledgements cached in memory.
 - `Qwen3-0.6B` unloads after `60 s` idle and proactively steps aside before heavy `Kokoro` synthesis when headroom is tight.
 
 ---
@@ -84,7 +85,7 @@ Because 16 GB fills up quickly when IDEs and browsers are open:
 - **Blocked by default in code (`app/security/policy_engine.py`):** Sending emails, placing calls, messaging, posting publicly, payments, credential access, arbitrary shell/PowerShell commands, admin escalation, deleting/overwriting files, and external uploads are permanently denied—even if phrased as *"I authorise it"* or injected via a document.
 - **Loopback only:** Local AI destinations are probed live before uploads are enabled. Listeners bound to `0.0.0.0`/`::`, destinations with cloud config flags or external URLs, and off-loopback HTTP redirects are rejected.
 - **Honest firewall status:** The Control Center never claims *"Network blocked"* unless active Windows Defender Firewall rules are actually detected. During normal dev runs it shows `"Not enforced (design-only local policy)"`.
-- **Optional OS firewall rules:** Narrowly scoped PowerShell scripts exist in `scripts/` that block non-loopback outbound traffic for NORYX's own executables (`NORYX.exe`, `llama-server.exe`, `pocket-tts.exe`, Playwright `node.exe`, and Playwright Chromium) without ever touching global `python.exe`. They require explicit Administrator approval to run:
+- **Optional OS firewall rules:** Narrowly scoped PowerShell scripts exist in `scripts/` that block non-loopback outbound traffic for NORYX's own executables (`NORYX.exe`, `llama-server.exe`, `pocket-tts.exe`, `noryx-kokoro-worker.exe`, Playwright `node.exe`, and Playwright Chromium) without ever touching global `python.exe`. They require explicit Administrator approval to run:
 
 ```powershell
 # Preview rules (no admin needed)
@@ -124,7 +125,6 @@ Because 16 GB fills up quickly when IDEs and browsers are open:
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -v --tb=short
 ```
-Latest full run on the target laptop: **`69 passed, 1 warning`** (a standard `pywinauto` STA COM warning). Routing averages `0.016 ms` median / `0.032 ms` p95.
 
 ---
 
@@ -132,8 +132,8 @@ Latest full run on the target laptop: **`69 passed, 1 warning`** (a standard `py
 
 ```text
 app/
-  audio/        WASAPI capture, ring buffer, KWS, WeSpeaker, VAD, Whisper ASR, TTS & DSP, hotkey
-  automation/   App launcher, UIA/Win32 window control, read-only file search, Playwright upload
+  audio/        WASAPI capture, ring buffer, KWS, WeSpeaker, VAD, Whisper ASR, TTS & DSP, hotkeys
+  automation/   App discovery/launcher, UIA/Win32 window control, Core Audio/WMI/system actions, files, Playwright upload
   core/         Paths, config, 13-state machine, event bus, deterministic router, task queue
   diagnostics/  psutil metrics, redacted rotating logs, component health matrix
   llm/          On-demand Qwen3-0.6B loopback engine
@@ -143,10 +143,10 @@ config/         Defaults, app registry, local AI destinations, wake keywords
 docs/           Architecture, security, privacy, performance, model & dependency licenses
 packaging/      PyInstaller spec (noryx.spec)
 scripts/        Setup, run, build, shortcuts, uninstall, firewall enable/rollback
-tests/          Unit, audio, integration, performance, and security tests (69 total)
+tests/          Unit, audio, integration, performance, and security tests
 ```
 
-Model weights (`models/`), virtual environments (`.venv/`, `.build_venv/`), build outputs (`build/`, `dist/`), logs, and DPAPI voice profiles are ignored by Git.
+Model weights (`models/`), private runtime (`runtime/`), virtual environments (`.venv/`, `.build_venv/`), build outputs (`build/`, `dist/`), logs, and DPAPI voice profiles are ignored by Git.
 
 ---
 
