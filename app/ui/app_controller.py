@@ -112,7 +112,9 @@ class NoryxController(QObject):
 
         self._holo_item: HoloEntityItem | None = None
         self._hud_visible = True
+        self._hud_compact = True
         self._preview_signal_level = 0.65
+        self._continuous_listening = False
 
         # Live measured audio state
         self._audio_devices: List[AudioDeviceInfo] = []
@@ -261,6 +263,7 @@ class NoryxController(QObject):
 
         self._log("INFO", "Shell", "NORYX initialized (Phases 3-5 wake, speaker verification, and ASR ready)")
         QTimer.singleShot(3500, self.refreshFirewallAudit)
+        QTimer.singleShot(2600, self._preload_tts_if_adaptive)
 
     def attach_holo_item(self, item: HoloEntityItem | None) -> None:
         self._holo_item = item
@@ -545,6 +548,12 @@ class NoryxController(QObject):
 
         if self._sm.current_state != AssistantState.CAPTURING_COMMAND:
             return
+        if not utterance.post_wake_has_speech and utterance.voiced_seconds < 0.08:
+            if self._continuous_listening and not self._shutting_down and self._mic_capturing:
+                self._begin_continuous_vad_capture(pre_seconds=0.25, initial_wait=3.2)
+            else:
+                self._sm.transition(AssistantState.IDLE, "No speech detected; returned to standby")
+            return
         self._sm.transition(AssistantState.VERIFYING_OWNER, "Verifying enrolled owner voice")
 
         # Run Stage 1 (Owner Verification) and conditionally Stage 2 (ASR) off the UI thread
@@ -575,12 +584,14 @@ class NoryxController(QObject):
             self._log("WARNING", "Speaker", f"Rejected non-owner/uncertain voice: {vres.reason} ({vres.latency_ms:.1f} ms)")
             if self._sm.current_state == AssistantState.VERIFYING_OWNER:
                 self._sm.transition(AssistantState.IDLE, vres.reason)
+                self._schedule_continuous_resume(350)
             return
 
         self._log("INFO", "Speaker", f"Verified owner: {vres.reason} ({vres.latency_ms:.1f} ms)")
         if ares is None:
             if self._sm.current_state == AssistantState.VERIFYING_OWNER:
                 self._sm.transition(AssistantState.IDLE, "Owner verified (ASR disabled)")
+                self._schedule_continuous_resume(350)
             return
 
         if self._sm.current_state == AssistantState.VERIFYING_OWNER:
@@ -592,7 +603,7 @@ class NoryxController(QObject):
             self._last_transcript = f"[Unclear] {ares.reason}"
             self._log("WARNING", "ASR", f"Low confidence / empty audio: {ares.reason}")
             self.asrInfoChanged.emit()
-            self._asr_hold_timer.start(800)
+            self._asr_hold_timer.start(450 if self._continuous_listening else 800)
             return
 
         display_cmd = ares.command_text or "(Wake phrase only — repeat with command)"
@@ -603,7 +614,7 @@ class NoryxController(QObject):
         if ares.command_text:
             self._execute_user_request(ares.command_text, from_voice=True)
         else:
-            self._asr_hold_timer.start(800)
+            self._asr_hold_timer.start(450 if self._continuous_listening else 800)
 
     @Slot()
     def _complete_asr_hold(self) -> None:
@@ -611,6 +622,7 @@ class NoryxController(QObject):
             return
         if self._sm.current_state == AssistantState.RECOGNISING_SPEECH:
             self._sm.transition(AssistantState.IDLE, "Ready")
+            self._schedule_continuous_resume(300)
 
     @Slot()
     def _complete_wake_hold(self) -> None:
@@ -944,6 +956,120 @@ class NoryxController(QObject):
     def toggleHud(self) -> None:
         self.setHudVisible(not self._hud_visible)
 
+    @Property(bool, notify=hudVisibilityChanged)
+    def hudCompact(self) -> bool:
+        return self._hud_compact
+
+    @Slot()
+    def toggleHudSize(self) -> None:
+        self._hud_compact = not self._hud_compact
+        self.hudVisibilityChanged.emit()
+        self._log("INFO", "HUD", "Floating HUD switched to compact size" if self._hud_compact else "Floating HUD switched to standard size")
+
+    @Property(bool, notify=stateInfoChanged)
+    def continuousListening(self) -> bool:
+        return self._continuous_listening
+
+    @Slot()
+    def _preload_tts_if_adaptive(self) -> None:
+        if self._shutting_down or self._tts is None or self._tts.backend_memory_mb > 0.0:
+            return
+        reserve_mb = float(self._config.defaults.get("performance", {}).get("os_safety_reserve_mb", 3072))
+        avail_mb = psutil.virtual_memory().available / (1024.0 * 1024.0)
+        if avail_mb >= reserve_mb or (self._adaptive_ram_mode and self._has_commit_headroom()):
+            self._tts.preload_selected_async()
+
+    def _begin_continuous_vad_capture(self, *, pre_seconds: float = 0.45, initial_wait: Optional[float] = None) -> bool:
+        if (
+            self._shutting_down
+            or self._sm.is_preview_active
+            or not self._mic_capturing
+            or self._vad is None
+            or self._actions.has_staged_upload
+            or self._actions.has_pending_choices
+        ):
+            return False
+        cur = self._sm.current_state
+        if cur in {AssistantState.MICROPHONE_OFF, AssistantState.PAUSED}:
+            return False
+        if cur == AssistantState.LISTENING:
+            self._sm.transition(AssistantState.IDLE, "Switching to voice command capture")
+            cur = self._sm.current_state
+        if cur not in {AssistantState.IDLE, AssistantState.CAPTURING_COMMAND}:
+            return False
+        if cur == AssistantState.IDLE:
+            self._sm.transition(AssistantState.WAKE_DETECTED, "Direct voice capture triggered")
+        pre_audio = (
+            self._capture.ring_buffer.read_last(int(round(pre_seconds * 16000)))
+            if self._capture is not None
+            else np.zeros(0, dtype=np.float32)
+        )
+        asr_cfg = self._config.defaults.get("asr", {})
+        wait_s = float(initial_wait if initial_wait is not None else asr_cfg.get("initial_wait_seconds", 2.8))
+        if self._start_vad_capture(
+            pre_audio,
+            self._commandCapturedSignal.emit,
+            initial_wait=wait_s,
+            max_sec=float(asr_cfg.get("max_utterance_seconds", 10.0)),
+        ):
+            if self._sm.current_state != AssistantState.CAPTURING_COMMAND:
+                reason = (
+                    "Continuous conversation listening (Speak naturally)"
+                    if self._continuous_listening
+                    else "Listening for voice command (Speak now)"
+                )
+                self._sm.transition(AssistantState.CAPTURING_COMMAND, reason)
+            return True
+        if self._sm.current_state == AssistantState.WAKE_DETECTED:
+            self._sm.transition(AssistantState.IDLE, "VAD capture unavailable")
+        return False
+
+    def _schedule_continuous_resume(self, delay_ms: int = 300) -> None:
+        if self._continuous_listening and not self._shutting_down and not self._sm.is_preview_active and self._mic_capturing:
+            QTimer.singleShot(max(120, int(delay_ms)), self._resume_continuous_capture)
+
+    @Slot()
+    def _resume_continuous_capture(self) -> None:
+        if not self._continuous_listening or self._shutting_down or self._sm.is_preview_active or not self._mic_capturing:
+            return
+        if self._tts is not None and self._tts.is_speaking:
+            return
+        if self._sm.current_state != AssistantState.IDLE:
+            return
+        self._begin_continuous_vad_capture(pre_seconds=0.25, initial_wait=3.2)
+
+    @Slot(bool)
+    def setContinuousListening(self, enabled: bool) -> None:
+        target = bool(enabled)
+        if target and (self._sm.current_state == AssistantState.MICROPHONE_OFF or not self._mic_capturing):
+            self._log("WARNING", "Audio", "Resume NORYX microphone (Ctrl+Alt+M) before starting continuous listening")
+            self._last_answer_text = "Microphone is muted. Resume the mic (Ctrl+Alt+M) and try again."
+            self.responseChanged.emit()
+            return
+        self._continuous_listening = target
+        self.stateInfoChanged.emit()
+        self.hudVisibilityChanged.emit()
+        if target:
+            if self._tts is not None and self._tts.is_speaking:
+                self._tts.stop_speaking()
+            self._audition.stop()
+            self._log("INFO", "Voice", "Continuous conversation listening started (click Stop to return to Hey Noryx standby)")
+            self._begin_continuous_vad_capture(pre_seconds=0.45)
+        else:
+            if self._active_capture_session is not None or self._sm.current_state in {
+                AssistantState.CAPTURING_COMMAND,
+                AssistantState.WAKE_DETECTED,
+                AssistantState.LISTENING,
+            }:
+                self._cancel_active_capture()
+                tgt, rsn = self._standby_state_target()
+                self._sm.transition(tgt, rsn)
+            self._log("INFO", "Voice", "Continuous listening stopped (Hey Noryx wake standby active)")
+
+    @Slot()
+    def toggleContinuousListening(self) -> None:
+        self.setContinuousListening(not self._continuous_listening)
+
     @Slot()
     def showControlCenter(self) -> None:
         self.controlCenterRequested.emit()
@@ -959,12 +1085,13 @@ class NoryxController(QObject):
             self._sm.transition(AssistantState.IDLE, "Resumed to standby")
             self._log("INFO", "State", "Resumed to IDLE standby")
         else:
+            self._continuous_listening = False
             self._sm.transition(AssistantState.PAUSED, "Paused by user")
             self._log("INFO", "State", "Switched to PAUSED")
 
     @Slot()
     def speakCommandNow(self) -> None:
-        """Directly start VAD voice capture without waiting for the wake phrase (Ctrl+Alt+N / UI / HUD)."""
+        """Click once to start continuous voice conversation (click again while listening to return to standby)."""
         if self._sm.is_preview_active:
             return
         if self._sm.current_state == AssistantState.MICROPHONE_OFF or not self._mic_capturing:
@@ -972,34 +1099,14 @@ class NoryxController(QObject):
             self._last_answer_text = "Microphone is muted. Resume the mic (Ctrl+Alt+M) and try again."
             self.responseChanged.emit()
             return
-        if self._tts is not None and self._tts.is_speaking:
-            self._tts.stop_speaking()
-        self._audition.stop()
-
-        cur = self._sm.current_state
-        if cur in {AssistantState.LISTENING, AssistantState.PAUSED}:
-            self._sm.transition(AssistantState.IDLE, "Switching to direct voice capture")
-            cur = self._sm.current_state
-        if cur != AssistantState.IDLE:
-            return
-
-        self._sm.transition(AssistantState.WAKE_DETECTED, "Direct voice capture triggered (Push-to-Talk)")
-        pre_audio = (
-            self._capture.ring_buffer.read_last(int(0.45 * 16000))
-            if self._capture is not None
-            else np.zeros(0, dtype=np.float32)
-        )
-        asr_cfg = self._config.defaults.get("asr", {})
-        if self._vad is not None and self._start_vad_capture(
-            pre_audio,
-            self._commandCapturedSignal.emit,
-            initial_wait=float(asr_cfg.get("initial_wait_seconds", 3.5)),
-            max_sec=float(asr_cfg.get("max_utterance_seconds", 10.0)),
+        if (
+            self._continuous_listening
+            and self._sm.current_state in {AssistantState.CAPTURING_COMMAND, AssistantState.WAKE_DETECTED}
+            and (self._tts is None or not self._tts.is_speaking)
         ):
-            self._sm.transition(AssistantState.CAPTURING_COMMAND, "Listening for voice command (Speak now)")
-            self._log("INFO", "Voice", "Direct voice capture started (Ctrl+Alt+N / Push-to-Talk)")
-        else:
-            self._sm.transition(AssistantState.IDLE, "VAD capture unavailable")
+            self.setContinuousListening(False)
+            return
+        self.setContinuousListening(True)
 
     @Slot()
     def toggleListeningMode(self) -> None:
@@ -1033,6 +1140,7 @@ class NoryxController(QObject):
             self._sm.transition(AssistantState.IDLE, "NORYX microphone capture resumed")
             self._log("INFO", "Mic", f"Resumed NORYX WASAPI capture on '{self._active_device_name}'")
         else:
+            self._continuous_listening = False
             self._wake_hold_timer.stop()
             if self._wake is not None:
                 self._wake.set_monitoring(False, reason="Suspended (Microphone muted)")
@@ -1235,6 +1343,7 @@ class NoryxController(QObject):
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._continuous_listening = False
         self._metrics_timer.stop()
         self._wake_hold_timer.stop()
         self._asr_hold_timer.stop()
@@ -1589,6 +1698,7 @@ class NoryxController(QObject):
         if cur in {AssistantState.ERROR, AssistantState.EXECUTING}:
             tgt, rsn = self._standby_state_target()
             self._sm.transition(tgt, rsn)
+            self._schedule_continuous_resume(320)
 
     def _speak_or_finish(self, text: str, *, force: bool = False) -> None:
         spoken = False
@@ -1618,6 +1728,7 @@ class NoryxController(QObject):
         else:
             tgt, rsn = self._standby_state_target()
             self._transition_safe(tgt, rsn)
+            self._schedule_continuous_resume(280)
 
     def _dispatch_phase8_route(self, route: CommandRouteResult, raw_utterance: str, *, origin: str) -> None:
         self._error_reset_timer.stop()
@@ -1725,7 +1836,7 @@ class NoryxController(QObject):
             self._transition_safe(AssistantState.ERROR, outcome.spoken_response)
             self._speak_or_finish(outcome.spoken_response)
 
-    def _select_qwen_app_catalog(self, query: str, limit: int = 28) -> List[Dict[str, str]]:
+    def _select_qwen_app_catalog(self, query: str, limit: int = 12) -> List[Dict[str, str]]:
         """Prioritise query-matching installed apps + curated apps within Qwen's context budget."""
         stop = {"open", "launch", "start", "run", "can", "you", "please", "the", "my", "app", "application", "program", "to", "for", "and"}
         tokens = [t for t in re.findall(r"[a-z0-9]{2,}", (query or "").lower()) if t not in stop]
@@ -1846,6 +1957,24 @@ class NoryxController(QObject):
                     self.togglePause()
                 self._speak_or_finish(route.spoken_response)
                 return
+            if route.action == "START_CONTINUOUS_LISTENING":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                if self.paused:
+                    self.togglePause()
+                self._continuous_listening = True
+                self.stateInfoChanged.emit()
+                self.hudVisibilityChanged.emit()
+                self._speak_or_finish(route.spoken_response)
+                return
+            if route.action == "STOP_CONTINUOUS_LISTENING":
+                self._last_answer_text = route.spoken_response
+                self.responseChanged.emit()
+                self._continuous_listening = False
+                self.stateInfoChanged.emit()
+                self.hudVisibilityChanged.emit()
+                self._speak_or_finish(route.spoken_response)
+                return
             if route.action == "HIDE_HUD":
                 self._last_answer_text = route.spoken_response
                 self.responseChanged.emit()
@@ -1882,6 +2011,7 @@ class NoryxController(QObject):
                 "CANCEL_UPLOAD",
                 "SHOW_SELECTED_DOCUMENT",
                 "PREPARE_EMAIL_DRAFT",
+                "CALCULATE",
                 "SET_VOLUME",
                 "VOLUME_STEP",
                 "MUTE_AUDIO",
@@ -1893,6 +2023,8 @@ class NoryxController(QObject):
                 "LOCK_WORKSTATION",
                 "SYSTEM_STATUS",
                 "TIME_DATE",
+                "SCROLL_PAGE",
+                "FIND_IN_PAGE",
             }:
                 self._dispatch_phase8_route(route, query, origin=origin)
                 return
@@ -1924,11 +2056,12 @@ class NoryxController(QObject):
         self._last_route_label = "Qwen3-0.6B Thinking..."
         self.responseChanged.emit()
 
-        apps_payload = self._select_qwen_app_catalog(query, limit=28)
+        apps_payload = self._select_qwen_app_catalog(query, limit=12)
         ai_payload = [{"id": d.id, "name": d.name} for d in self._config.registered_ai_destinations if d.enabled]
         detailed = bool(route.detailed_llm) if route is not None else False
         allow_think = bool(route.allow_brief_reasoning) if route is not None else True
         action_hint = route.action if route is not None else "AMBIGUOUS"
+        route_target = route.target_id if route is not None else ""
 
         def _worker() -> None:
             assert self._qwen is not None
@@ -1986,8 +2119,26 @@ class NoryxController(QObject):
                     return
 
             use_ctx = ctx_source if action_hint == "SUMMARISE_CONTEXT" else ""
+            qwen_query = query
+            if action_hint == "SUMMARISE_CONTEXT" and route_target == "__ACTIVE_PAGE__":
+                page_txt, win_title = sysctrl.extract_active_window_text(self._actions.window_controller)
+                if not page_txt and context_text.strip():
+                    page_txt = context_text.strip()
+                if not page_txt:
+                    self._requestDoneSignal.emit({
+                        "kind": "answer",
+                        "ok": False,
+                        "text": "I couldn't read visible text from an open webpage or document to summarize.",
+                        "latency_ms": 0.0,
+                        "load_ms": 0.0,
+                        "reasoning": False,
+                    })
+                    return
+                use_ctx = page_txt
+                if win_title:
+                    qwen_query = f"{query} (from window '{win_title[:60]}')"
             ans = self._qwen.generate_answer(
-                query,
+                qwen_query,
                 context_text=use_ctx,
                 allow_brief_reasoning=allow_think,
                 detailed=detailed,
@@ -2083,6 +2234,7 @@ class NoryxController(QObject):
             else:
                 tgt, reason = self._standby_state_target()
                 self._sm.transition(tgt, reason)
+                self._schedule_continuous_resume(320)
         self.speechPlaybackChanged.emit()
         self.voiceSettingsChanged.emit()
 
@@ -2096,6 +2248,7 @@ class NoryxController(QObject):
         if self._sm.current_state == AssistantState.SPEAKING and not self._sm.is_preview_active:
             tgt, _ = self._standby_state_target()
             self._sm.transition(tgt, message)
+            self._schedule_continuous_resume(350)
         self.speechPlaybackChanged.emit()
         self.voiceSettingsChanged.emit()
 
