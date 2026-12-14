@@ -39,3 +39,22 @@ Side-by-side workload: Antigravity (`20` procs, `3,116.8 MB` RSS) + isolated Chr
   - **Offline SAPI Waveform Corpus (`36` utterances + `15 dB`/`10 dB` noise):** `13/14` clean positives (`92.9%` overall / `100%` natural pronunciation — only non-natural Hazel UK literal spelling miss), `13/14` at `15 dB` SNR, `0/22` false accepts across confusables, and `0` false triggers across `40+ s` continuous clean/noisy negative speech streams.
   - **Live Speaker-to-WASAPI-Microphone Trials (`Zenbook speakers -> Microphone Array`):** `3/5` positive phrases triggered (`norm_david`, `cmd_david`, `norm_zira`, `decode=11.69–14.66 ms`, `event_dispatch=11.85–14.76 ms`), while `soft_david` (`-36.6 dBFS` room speaker) and `fast_david` (`rate=2`, `-18.8 dBFS` transient speaker distortion) missed acoustically; `0/4` negative acoustic trials triggered (`neg_norah`, `neg_tricks`, `neg_vscode`, `neg_alex`) and `0` quiet-room standby false wakes occurred.
 
+## Phases 10–11 (Final Memory Profiling, Idle Unload Optimizations & Stress Benchmarks)
+Side-by-side laptop host state (`15,733.9 MB` RAM, `os_safety_reserve_mb: 3072` preserved): Antigravity (`~3,809 MB`), Chrome (`~1,587 MB`), ChatGPT Desktop (`~1,481 MB`), Windows OS services (`~4,075 MB`), leaving `~2.65–2.66 GB` free before NORYX inference workers load.
+
+| Component / Stage | Working Set (`rss`) | Private Committed (`private`) | Unique Set (`uss`) | Idle Reclaim / Optimization |
+| :--- | :---: | :---: | :---: | :--- |
+| UI-only (Control Center + Transparent HUD visible / hidden) | `262.44 / 263.24 MB` | `791.81 / 792.70 MB` | `177.50 / 177.52 MB` | HUD hidden stops all GPU ticks (`0.0 FPS`) |
+| + Shared WASAPI capture + KWS `3.3M INT8` | `314.32 MB` *(+51.9)* | `840.72 MB` | `221.79 MB` | Persistent lightweight standby |
+| + `WeSpeaker ResNet34-LM` | `340.50 MB` *(+26.2)* | `865.58 MB` | `247.90 MB` | Persistent after enrollment |
+| + `Whisper base.en INT8` (`ensure_loaded`) | `523.51 MB` *(+183.0)* | `1,049.48 MB` | `431.47 MB` | Auto-unloaded after `90 s` idle (`271.0 -> 93.0 MB` standalone RSS test, `-178.0 MB`) |
+| `Qwen3-0.6B-Q4_0` (`llama-server.exe`, `ctx=1024`) | `795.95 MB` | `502.40 MB` | `424.94 MB` | `60 s` idle TTL + unloads ahead of Kokoro FP16 when `< reserve + 660 MB` |
+| `Pocket TTS` (`pocket-tts.exe`) | `235.00–250.20 MB` | `228.66 MB` | `223.89 MB` | `90 s` idle TTL (`250.2 -> 0.0 MB`), `_ack_cache` replays short acks in `40.5 ms` at `0.0 MB` worker RAM |
+| `Kokoro-82M FP16` worker | `593.4–643.4 MB` | — | — | Stopped automatically on switch or `90 s` idle TTL |
+| `Playwright` transient browser (`node.exe` + 7× `chrome.exe`) | `498.49 MB` | `304.71 MB` | `204.95 MB` | Ephemeral context closes immediately after upload receipt |
+
+### Phase 11 Stress Latency (`test_phase11_stress_and_memory.py`, `4 / 4 passed in 11.04s`)
+- **Deterministic Routing (`50` runs across `10` command types):** `p50 = 0.016 ms`, `p95 = 0.032 ms`
+- **Policy Authorization Gate (`50` checks):** `p50 = 0.002 ms`, `p95 = 0.006 ms`
+- **Rapid WASAPI Mute/Resume + HUD Show/Hide Stress (`4` consecutive full cycles + standby KWS):** `IDLE` recovered cleanly, `306.4 MB` Working Set, zero dropped cycles, `3072 MB` safety reserve preserved.
+
