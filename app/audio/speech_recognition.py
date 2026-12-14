@@ -131,7 +131,9 @@ class SpeechRecognizer(QObject):
         arr = np.ascontiguousarray(audio_16k, dtype=np.float32).ravel()
         dur_s = round(len(arr) / float(self._cfg.sample_rate), 2)
 
-        if dur_s < 0.35 or float(np.sqrt(np.mean(arr * arr))) < 0.004:
+        peak = float(np.max(np.abs(arr))) if len(arr) > 0 else 0.0
+        rms = float(np.sqrt(np.mean(arr * arr))) if len(arr) > 0 else 0.0
+        if dur_s < 0.28 or (rms < 0.0018 and peak < 0.012):
             return TranscriptResult(
                 raw_text="",
                 command_text="",
