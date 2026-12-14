@@ -1,138 +1,160 @@
-# NORYX — Local-Only Voice-Controlled Windows Operator
+# NORYX
 
-NORYX is a fast, lightweight, completely local Windows 11 x64 desktop voice operator built with **Python 3.11** and **PySide6 / Qt Quick**. It detects the wake phrase **"Hey Noryx"**, verifies the owner's enrolled voice, transcribes commands offline, routes simple operations deterministically without waking an LLM, executes approved Windows actions, optionally answers questions using a local `Qwen3-0.6B` model, and speaks responses naturally using user-selectable local male voices.
+NORYX is a local-only voice assistant for Windows 11. It sits quietly on the desktop, listens for **"Hey Noryx"**, checks that it's actually my voice speaking, understands what I want, does the job directly on Windows, and answers back in a natural male voice.
 
-No microphone audio, voiceprints, transcripts, files, screenshots, or telemetry are sent to external services.
-
----
-
-## Core Capabilities (Phases 0–12)
-
-| Phase | Component | Implementation |
-| :---: | :--- | :--- |
-| **0–1** | **Desktop Shell & Floating HUD** | PySide6/Qt Quick Control Center, system tray icon, 13-state finite state machine, and a genuinely transparent, cardless floating 3D golden holographic particle entity (`WS_EX_LAYERED`, `0.0 FPS` when hidden). |
-| **2** | **Audio Pipeline & Global Hotkey** | Single shared Windows WASAPI 16 kHz mono capture stream, fixed `375.0 KB` in-memory ring buffer (zero disk recordings), real-time RMS/dBFS level meter, device selector, and Win32 `RegisterHotKey` (`Ctrl+Alt+M`). |
-| **3** | **Wake-Word Detection** | Continuous 1-thread CPU keyword spotting (`sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` INT8) configured for `Hey Noryx`. |
-| **4** | **Owner Voice Verification** | `WeSpeaker ResNet34-LM` embedding verification using 8–10 enrollment samples aggregated into a centroid vector encrypted per Windows user via Win32 DPAPI (`%LOCALAPPDATA%\NORYX\owner_voice_profile.dpapi`). |
-| **5** | **Voice Activity Detection & ASR** | `Silero VAD` + on-demand `Whisper base.en INT8` speech recognition gated strictly behind wake detection and owner verification. |
-| **6** | **Deterministic Router & Local LLM** | Zero-LLM routing for common commands (`Open Chrome`, `Switch to VS Code`, etc.) plus optional on-demand `Qwen3-0.6B Q4_0` via `llama-server.exe` bound strictly to `127.0.0.1`. |
-| **7** | **Selectable Local Male TTS** | Control Center dropdown for locally available male voices (`Kyutai Pocket TTS` `george`, `paul`, `michael`, `marius`; optional isolated `Kokoro-82M FP16` `bm_george`, `bm_lewis`, `am_michael`, `am_adam`, `am_fenrir`) with clarity DSP, pause/resume/interrupt, persisted settings, and real playback-amplitude HUD sync. |
-| **8** | **Windows Control & File Search** | Validated Start Menu/app registry (`shell=False`, detached GUI launches), `pywinauto` UIA + Win32 window control with hung-window timeouts, and read-only scoped local file discovery with ambiguity disambiguation. |
-| **9** | **Loopback-Only Local AI Upload** | Isolated Playwright Chromium context (no user Chrome profile/cookies), DNS blocking (`--host-resolver-rules`), default-deny HTTP/HTTPS/WS routing, live destination safety probing, mandatory on-screen confirmation card, and destination receipt verification. |
-| **10** | **Privacy & Security Hardening** | Central `PolicyEngine` blocking outbound comms, payments, credential access, arbitrary shells, privilege escalation, and destructive writes regardless of LLM output; log redaction; DPAPI storage; proxy-bypass loopback client; opt-in per-process Defender Firewall scripts. |
-| **11** | **Memory Optimization & Stress** | Automatic idle unload for `Whisper base.en` (`90 s` TTL, reclaiming `~178 MB` RSS), `TTS` workers (`90 s` TTL while keeping `_ack_cache` active at `0.0 MB` worker RAM), and `Qwen3-0.6B` (`60 s` TTL + pre-Kokoro unload headroom), preserving the `3072 MB` OS RAM safety reserve. |
-| **12** | **Windows Packaging & Lifecycle** | Isolated PyInstaller `--onedir` build (`dist\NORYX\NORYX.exe`, `350.58 MB` bundle + external `models/` NTFS junction), Start Menu shortcut installer, and non-destructive clean uninstaller. |
+The whole point of building this was to keep it small, fast, and private. No OpenAI or Gemini APIs, no cloud speech-to-text, no vector databases, no background telemetry, and no heavy agent framework slowing down a simple command like *"open VS Code."*
 
 ---
 
-## Architecture Overview
+## What It Actually Does
+
+- **Listens on standby with almost no overhead.** A tiny wake-word model runs continuously on one CPU thread while the mic is active. Full speech recognition, the language model, and text-to-speech stay asleep until needed.
+- **Checks who is speaking.** Saying "Hey Noryx" only wakes it up—it doesn't run a command unless the voice matches the enrolled owner profile stored locally with Windows DPAPI. Raw enrollment clips are never kept on disk.
+- **Handles simple commands instantly.** Phrases like *"open Chrome"*, *"switch to VS Code"*, *"minimise this window"*, or *"find my project report"* go straight through a deterministic router in well under a millisecond. The LLM isn't even woken up.
+- **Answers questions and handles fuzzy phrasing locally.** If I say something conversational like *"can you bring up the code editor?"* or *"explain what an API is"*, an on-demand `Qwen3-0.6B` model handles it locally and speaks the final answer back.
+- **Speaks with selectable male voices.** From the Control Center I can pick between locally installed `Kyutai Pocket TTS` voices (`george`, `paul`, `michael`, `marius`) and `Kokoro-82M` voices (`bm_george`, `bm_lewis`, `am_michael`, `am_adam`, `am_fenrir`), tweak speed/volume, pause, resume, or cut it off mid-sentence.
+- **Controls Windows apps, windows, and local files.** Launches apps from a validated registry (no `shell=True`), switches/minimises/maximises/restores windows via UI Automation and Win32 APIs, and runs read-only searches across configured folders (Desktop, Documents, Downloads, and added project folders). If multiple files match, it asks instead of guessing.
+- **Uploads files to verified local AI apps only.** Using an isolated Playwright Chromium context with external DNS and network requests blocked, it can upload a document to a loopback (`127.0.0.1` / `::1`) AI interface—only after live verification and an on-screen confirmation click.
+- **Floats cleanly over the desktop.** The golden holographic particle sphere has a genuinely transparent, cardless window background (`WS_EX_LAYERED`). It reacts to real microphone energy, processing state, task execution, and TTS playback amplitude, and stops rendering completely (`0 FPS`) when hidden.
+- **Gives you a real kill switch.** Pressing `Ctrl+Alt+M` (via Windows `RegisterHotKey`) actually stops the WASAPI capture stream, releases the mic, and zeroes the in-memory audio buffer.
+
+---
+
+## How the Pipeline Works
 
 ```text
-app/
-├── audio/        # Shared WASAPI capture, ring buffer, KWS, WeSpeaker, VAD, Whisper ASR, Pocket/Kokoro TTS, DSP, Ctrl+Alt+M hotkey
-├── automation/   # App registry/launcher, UIA/Win32 window controller, read-only file search, isolated Playwright local AI adapter
-├── core/         # Paths (dev + frozen), configuration, 13-state machine, event bus, deterministic command router, serial task queue
-├── diagnostics/  # psutil metrics, redacted rotating logger, honest subsystem health matrix
-├── llm/          # On-demand loopback Qwen3-0.6B engine (llama-server.exe)
-├── security/     # Central PolicyEngine, loopback/DNS/redirect network guard, DPAPI storage, Defender Firewall audit
-└── ui/           # PySide6/Qt Quick Control Center, cardless transparent floating HUD, holographic renderer, system tray
-config/           # defaults.json, applications.json, local_destinations.json, hey_noryx_keywords.txt
-docs/             # ARCHITECTURE.md, SECURITY.md, PRIVACY.md, PERFORMANCE.md, MODEL_LICENSES.md, THIRD_PARTY_NOTICES.md
-packaging/        # noryx.spec (PyInstaller --onedir)
-scripts/          # setup, run, build_package, install_noryx_shortcuts, uninstall_noryx, enable/rollback_network_lockdown
-tests/            # unit, audio, integration, performance, and security suites (69 tests)
+Microphone (WASAPI, 16 kHz mono, RAM-only ring buffer)
+   │
+   ▼
+Wake Word (sherpa-onnx KWS 3.3M INT8, 1 CPU thread)
+   │  "Hey Noryx"
+   ▼
+Owner Verification (WeSpeaker ResNet34-LM + DPAPI voiceprint)
+   │  verified owner only
+   ▼
+Voice Activity Detection + Speech Recognition (Silero VAD + Whisper base.en INT8)
+   │
+   ├── Deterministic command? ──► Central Policy Gate ──► Windows Action / Local File Search / Local AI Upload
+   │
+   └── Question or fuzzy intent? ──► Qwen3-0.6B (llama.cpp on 127.0.0.1, unloaded when idle)
+                                          │
+                                          ▼
+                               Selected Male TTS (Pocket TTS / Kokoro-82M)
+                                          │
+                                          ▼
+                         Audio Playback + Floating HUD Amplitude Sync
 ```
 
----
-
-## Hardware & Runtime Requirements
-
-- **OS:** Windows 11 x64
-- **Primary Target Hardware:** ASUS Zenbook 14 OLED UX3405MA (`Intel Core Ultra 5 125H`, `16 GB LPDDR5x RAM`, CPU-first inference)
-- **Python:** CPython `3.11` x64 (`.venv`, 21 pinned runtime packages; zero telemetry SDKs)
-- **Memory Reserve:** Production config enforces `os_safety_reserve_mb: 3072` (`3 GB`) before loading optional local LLM or TTS workers. Basic Windows commands and deterministic routing continue working even when available RAM is below the reserve.
-
-> **Note:** Downloaded model weights (`models/`), virtual environments (`.venv/`, `.build_venv/`), build outputs (`build/`, `dist/`), logs, and DPAPI voice profiles are excluded from Git via `.gitignore`.
+If an internet connection isn't there, nothing breaks—because nothing in the runtime uses the internet in the first place.
 
 ---
 
-## Local Security & Network Policy
+## Tech Stack (and Why I Picked Each Piece)
 
-- **Zero external runtime dependency:** Speech capture, wake spotting, speaker verification, ASR, command routing, LLM inference, and TTS run offline on-device.
-- **No cloud fallback:** When a local model is unavailable or RAM is below `3072 MB`, NORYX reports the limitation or uses deterministic commands—it never switches to a remote API.
-- **Honest Firewall Reporting:** The Control Center distinguishes between application-layer loopback design (`"Not enforced (design-only local policy)"`) and verified OS firewall enforcement (`"Network blocked (Verified OS Firewall)"`).
-- **Opt-In Windows Defender Firewall Lockdown:** Administrative firewall rules are **never** applied automatically and never block global `python.exe`. To enforce or roll back narrowly scoped rules for the packaged app and helpers, run in an **Administrator PowerShell**:
+- **Python 3.11 (x64)** — Best compatibility for prebuilt Windows wheels across PySide6, sherpa-onnx, NumPy, and sounddevice without needing to compile anything from scratch.
+- **PySide6 / Qt Quick (QML)** — Native desktop UI and hardware-accelerated window compositing with real per-pixel transparency for the floating holographic sphere. No Electron overhead.
+- **sounddevice (Windows WASAPI)** — Single shared 16 kHz mono microphone stream feeding a fixed `375 KB` circular buffer in RAM. Audio never touches the disk by default.
+- **sherpa-onnx + Silero VAD** — Lightweight CPU-friendly inference for wake-word spotting (`kws-zipformer-gigaspeech-3.3M-2024-01-01` INT8), voice activity detection, and offline speech recognition (`Whisper base.en INT8`).
+- **WeSpeaker (`resnet34_LM.onnx`)** — Fast speaker embedding model for verifying the owner's voice against a DPAPI-encrypted centroid profile.
+- **llama.cpp (`llama-server.exe`) + `Qwen3-0.6B-Q4_0.gguf`** — Small enough to run smoothly on CPU on a 16 GB laptop alongside Chrome and VS Code, loaded only when needed and bound strictly to `127.0.0.1`.
+- **Kyutai Pocket TTS (`pocket-tts.exe`) & Kokoro-82M (`kokoro-v1.0.fp16.onnx`)** — Two local neural TTS options so I could actually audition and pick a natural, non-robotic male voice. Pocket TTS is the lighter default (~`235–250 MB` RSS); Kokoro runs in a separate worker when selected (~`593–643 MB` RSS).
+- **pywinauto (UIA) + Win32 APIs (`pywin32` / `ctypes`)** — Real Windows window management, hung-window timeouts, Start Menu discovery, DPAPI encryption, and global `RegisterHotKey` (`Ctrl+Alt+M`).
+- **Playwright (Chromium)** — Used solely for isolated, loopback-only local AI uploads with custom DNS blocking (`--host-resolver-rules`) and default-deny routing. Never touches my personal Chrome profile.
+- **psutil** — Live RAM, CPU, working set, and OS socket table monitoring.
+- **PyInstaller 6.21.0 (build-only `.build_venv`)** — Freezes the app into a standalone `--onedir` bundle (`dist\NORYX\NORYX.exe`) without polluting the clean runtime `.venv`.
+
+No Docker, no CUDA, no Ollama, no LangChain, no vector database, no cloud fallback.
+
+---
+
+## Target Hardware & Memory Discipline
+
+Built and tested on an **ASUS Zenbook 14 OLED UX3405MA** (`Intel Core Ultra 5 125H`, `16 GB LPDDR5x`, Windows 11 x64) running alongside Chrome, VS Code, and Antigravity.
+
+Because 16 GB fills up quickly when IDEs and browsers are open:
+- NORYX enforces a **`3072 MB` OS available-RAM reserve** before loading optional LLM or TTS workers. If free memory drops below that, basic deterministic Windows commands still work—only the heavy models pause.
+- `Whisper base.en` unloads automatically after `90 s` idle (reclaiming `~178 MB` RSS in standalone testing) and reloads on demand.
+- `TTS` workers shut down after `90 s` idle (`250 → 0 MB` for Pocket TTS) while keeping short acknowledgements like *"Opening Calculator."* cached in memory for instant replay.
+- `Qwen3-0.6B` unloads after `60 s` idle and proactively steps aside before heavy `Kokoro` synthesis when headroom is tight.
+
+---
+
+## Privacy, Security & Firewall Hardening
+
+- **Blocked by default in code (`app/security/policy_engine.py`):** Sending emails, placing calls, messaging, posting publicly, payments, credential access, arbitrary shell/PowerShell commands, admin escalation, deleting/overwriting files, and external uploads are permanently denied—even if phrased as *"I authorise it"* or injected via a document.
+- **Loopback only:** Local AI destinations are probed live before uploads are enabled. Listeners bound to `0.0.0.0`/`::`, destinations with cloud config flags or external URLs, and off-loopback HTTP redirects are rejected.
+- **Honest firewall status:** The Control Center never claims *"Network blocked"* unless active Windows Defender Firewall rules are actually detected. During normal dev runs it shows `"Not enforced (design-only local policy)"`.
+- **Optional OS firewall rules:** Narrowly scoped PowerShell scripts exist in `scripts/` that block non-loopback outbound traffic for NORYX's own executables (`NORYX.exe`, `llama-server.exe`, `pocket-tts.exe`, Playwright `node.exe`, and Playwright Chromium) without ever touching global `python.exe`. They require explicit Administrator approval to run:
 
 ```powershell
-# Preview rules without elevation
+# Preview rules (no admin needed)
 .\scripts\enable_network_lockdown.ps1 -ProgramPath "E:\j2.0\NORYX\dist\NORYX\NORYX.exe" -DryRun
 
-# Enable (Administrator PowerShell required)
+# Apply rules (run in Administrator PowerShell)
 .\scripts\enable_network_lockdown.ps1 -ProgramPath "E:\j2.0\NORYX\dist\NORYX\NORYX.exe"
 
-# Roll back only NORYX rules (Administrator PowerShell required)
+# Remove only NORYX rules (run in Administrator PowerShell)
 .\scripts\rollback_network_lockdown.ps1
 ```
 
 ---
 
-## Quick Start (Development)
+## Running & Building
 
+**From source:**
 ```powershell
-# Set up Python 3.11 environment
 .\scripts\setup.ps1
-
-# Run from source
 .\scripts\run.ps1
 ```
 
-## Packaging, Shortcuts & Clean Uninstall
-
+**Package as a Windows executable (`dist\NORYX\NORYX.exe`):**
 ```powershell
-# Build portable Windows bundle at dist\NORYX\NORYX.exe (uses isolated .build_venv)
 .\scripts\build_package.ps1 -Clean
-
-# Create Start Menu shortcut (add -IncludeDesktop if desired)
-.\scripts\install_noryx_shortcuts.ps1
-
-# Preview or execute clean uninstall (preserves source models\ and %LOCALAPPDATA%\NORYX by default)
-.\scripts\uninstall_noryx.ps1 -DryRun
-.\scripts\uninstall_noryx.ps1
+.\scripts\install_noryx_shortcuts.ps1        # adds Start Menu shortcut (-IncludeDesktop optional)
+.\dist\NORYX\NORYX.exe --smoke-check         # quick self-test (audio, HUD, wake, sockets, firewall status)
 ```
 
-Packaged verification flags:
+**Uninstall cleanly:**
 ```powershell
-.\dist\NORYX\NORYX.exe --version
-.\dist\NORYX\NORYX.exe --smoke-check
+.\scripts\uninstall_noryx.ps1 -DryRun        # preview first
+.\scripts\uninstall_noryx.ps1                # keeps source models\ and %LOCALAPPDATA%\NORYX unless -PurgeUserData is passed
 ```
 
----
-
-## Testing & Verified Benchmarks
-
-Run the full test suite:
+**Run tests:**
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -v --tb=short
 ```
-
-Latest verified run on target hardware (Windows 11 x64, alongside active IDE & browser workloads):
-- **Suite Result:** `69 passed, 1 warning` (`pywinauto` STA COM warning)
-  - `tests/unit/*`: 14 passed
-  - `tests/audio/*`: 25 passed
-  - `tests/integration/*`: 12 passed (`test_phase1`, `test_phase8`, `test_phase9`, `test_phase12`)
-  - `tests/performance/*`: 4 passed (`test_phase11`)
-  - `tests/security/*`: 14 passed (`test_phase8`, `test_phase10`)
-- **Deterministic Latency:** Routing `p50 = 0.016 ms` / `p95 = 0.032 ms`; Policy gate `p50 = 0.002 ms` / `p95 = 0.006 ms`.
-- **Idle Memory Reclaim:** Whisper `base.en` unloads (`271.0 → 93.0 MB` standalone test); Pocket TTS unloads (`250.2 → 0.0 MB` child RSS while cached short acknowledgements replay in `40.5 ms`).
-- **Real OS Socket Audit:** Verified zero `0.0.0.0`/`::` listeners and zero non-loopback remote sockets across `NORYX.exe`, `llama-server.exe`, `pocket-tts.exe`, and Playwright Chromium.
+Latest full run on the target laptop: **`69 passed, 1 warning`** (a standard `pywinauto` STA COM warning). Routing averages `0.016 ms` median / `0.032 ms` p95.
 
 ---
 
-## Documentation
+## Project Layout
 
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module layout and runtime data flow
-- [SECURITY.md](docs/SECURITY.md) — Central policy boundaries, subprocess audit, and Defender Firewall plan
-- [PRIVACY.md](docs/PRIVACY.md) — Ephemeral audio buffers, DPAPI voiceprint storage, and log redaction
-- [PERFORMANCE.md](docs/PERFORMANCE.md) — Hardware benchmarks, memory profiling, and stress test metrics
-- [MODEL_LICENSES.md](docs/MODEL_LICENSES.md) — Model sources, versions, and declared licenses
-- [THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) — Runtime and build-time dependency license notices
+```text
+app/
+  audio/        WASAPI capture, ring buffer, KWS, WeSpeaker, VAD, Whisper ASR, TTS & DSP, hotkey
+  automation/   App launcher, UIA/Win32 window control, read-only file search, Playwright upload
+  core/         Paths, config, 13-state machine, event bus, deterministic router, task queue
+  diagnostics/  psutil metrics, redacted rotating logs, component health matrix
+  llm/          On-demand Qwen3-0.6B loopback engine
+  security/     PolicyEngine, network/redirect guard, DPAPI storage, Defender Firewall audit
+  ui/           Control Center QML, transparent floating HUD, holographic renderer, system tray
+config/         Defaults, app registry, local AI destinations, wake keywords
+docs/           Architecture, security, privacy, performance, model & dependency licenses
+packaging/      PyInstaller spec (noryx.spec)
+scripts/        Setup, run, build, shortcuts, uninstall, firewall enable/rollback
+tests/          Unit, audio, integration, performance, and security tests (69 total)
+```
+
+Model weights (`models/`), virtual environments (`.venv/`, `.build_venv/`), build outputs (`build/`, `dist/`), logs, and DPAPI voice profiles are ignored by Git.
+
+---
+
+## More Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [docs/SECURITY.md](docs/SECURITY.md)
+- [docs/PRIVACY.md](docs/PRIVACY.md)
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
+- [docs/MODEL_LICENSES.md](docs/MODEL_LICENSES.md)
+- [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)
