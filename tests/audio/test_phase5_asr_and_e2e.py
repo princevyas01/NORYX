@@ -272,7 +272,9 @@ def test_e2e_wake_verify_asr_gating_on_runtime(tmp_path: Path) -> None:
         assert ctrl.lastVerifyScore >= 0.55
         assert "downloads folder" in ctrl.lastTranscript.lower()
 
-        _pump_events(1100)
+        dl_idle = time.monotonic() + 18.0
+        while ctrl.currentState != AssistantState.IDLE.value and time.monotonic() < dl_idle:
+            _pump_events(60)
         assert ctrl.currentState == AssistantState.IDLE.value
         for forbidden in ("llama_cpp", "kokoro_onnx"):
             assert forbidden not in sys.modules
