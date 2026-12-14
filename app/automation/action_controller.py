@@ -16,6 +16,7 @@ from app.automation.local_ai_adapter import (
     open_local_ai_interface,
 )
 from app.automation.window_controller import WindowActionResult, WindowController
+from app.automation import system_control as sysctrl
 from app.core.command_router import CommandRouteResult
 from app.core.configuration import ApplicationEntry, ConfigManager, LocalAiDestination
 from app.core.state_machine import SubActivity
@@ -59,7 +60,7 @@ class ActionController:
         self._headless_browser = bool(headless_browser)
         self.window_controller = window_controller or WindowController()
         self.policy = policy_engine or PolicyEngine(
-            applications_provider=lambda: self._config.applications,
+            applications_provider=lambda: self._config.all_applications,
             search_roots_provider=lambda: self._config.search_roots,
             destinations_provider=lambda: self._config.registered_ai_destinations,
         )
@@ -130,7 +131,7 @@ class ActionController:
 
     def _find_app(self, app_id: str) -> Optional[ApplicationEntry]:
         low = (app_id or "").strip().lower()
-        return next((a for a in self._config.applications if a.id.lower() == low), None)
+        return next((a for a in self._config.all_applications if a.id.lower() == low), None)
 
     def execute_route(
         self,
@@ -404,7 +405,64 @@ class ActionController:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
             )
 
+        # Native local Windows system & hardware actions
+        if action in {
+            "SET_VOLUME",
+            "VOLUME_STEP",
+            "MUTE_AUDIO",
+            "SET_BRIGHTNESS",
+            "BRIGHTNESS_STEP",
+            "MEDIA_CONTROL",
+            "SNAP_WINDOW",
+            "TAKE_SCREENSHOT",
+            "LOCK_WORKSTATION",
+            "SYSTEM_STATUS",
+            "TIME_DATE",
+        }:
+            return self._execute_system_action(action, route.target_id, raw_utterance)
+
         return ActionExecutionOutcome(False, action, "That operation isn't handled by the action controller.", "Unsupported")
+
+    def _parse_int_target(self, val: str, default: int) -> int:
+        m = re.search(r"-?\d+", str(val or ""))
+        if not m:
+            return default
+        try:
+            return int(m.group(0))
+        except Exception:
+            return default
+
+    def _execute_system_action(self, action: str, target_id: str, raw_utterance: str) -> ActionExecutionOutcome:
+        res: sysctrl.SystemActionResult
+        if action == "SET_VOLUME":
+            res = sysctrl.set_system_volume(self._parse_int_target(target_id, 30))
+        elif action == "VOLUME_STEP":
+            res = sysctrl.step_system_volume(self._parse_int_target(target_id, 10))
+        elif action == "MUTE_AUDIO":
+            res = sysctrl.set_system_mute(str(target_id or "mute").lower() != "unmute")
+        elif action == "SET_BRIGHTNESS":
+            res = sysctrl.set_brightness(self._parse_int_target(target_id, 60))
+        elif action == "BRIGHTNESS_STEP":
+            res = sysctrl.step_brightness(self._parse_int_target(target_id, 15))
+        elif action == "MEDIA_CONTROL":
+            res = sysctrl.media_control(target_id or "play_pause")
+        elif action == "SNAP_WINDOW":
+            res = sysctrl.snap_foreground_window(target_id or "left", self.window_controller)
+        elif action == "TAKE_SCREENSHOT":
+            res = sysctrl.take_screenshot()
+        elif action == "LOCK_WORKSTATION":
+            res = sysctrl.lock_workstation()
+        elif action == "TIME_DATE":
+            res = sysctrl.read_time_date()
+        else:  # SYSTEM_STATUS
+            res = sysctrl.read_system_status(target_id or "all")
+        return ActionExecutionOutcome(
+            ok=res.ok,
+            action=action,
+            spoken_response=res.spoken_response,
+            detail=res.detail,
+            latency_ms=res.latency_ms,
+        )
 
     def open_disambiguation_choice(self, one_based_index: int, *, origin: str = "authenticated_owner") -> ActionExecutionOutcome:
         """Open a user-selected file/folder candidate cleanly OR stage it for local AI upload confirmation."""
