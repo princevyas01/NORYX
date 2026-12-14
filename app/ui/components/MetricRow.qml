@@ -20,6 +20,7 @@ ColumnLayout {
 
         ColumnLayout {
             Layout.fillWidth: true
+            Layout.minimumWidth: 220
             spacing: 2
             Text {
                 text: root.label
@@ -47,6 +48,8 @@ ColumnLayout {
             font.pixelSize: 12
             font.weight: Font.Medium
             horizontalAlignment: Text.AlignRight
+            Layout.maximumWidth: 460
+            elide: Text.ElideRight
         }
     }
 
