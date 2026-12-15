@@ -46,6 +46,8 @@ _STOP_TOKENS = frozenset({
     "find", "locate", "search", "open", "show", "me", "my", "the", "a", "an",
     "file", "files", "document", "documents", "folder", "directory", "in", "on", "from",
     "latest", "newest", "most", "recent", "please", "can", "you", "for",
+    "where", "is", "cant", "can't", "cannot", "able", "unable", "which", "that",
+    "called", "named", "about", "missing", "lost", "help",
 })
 
 
@@ -86,7 +88,7 @@ def _format_mtime(ts: float) -> str:
 
 
 def _resolve_root_hint(query_low: str, roots: Sequence[Path], known_folders: Dict[str, Path]) -> Optional[Path]:
-    for label in ("downloads", "documents", "desktop"):
+    for label in ("downloads", "documents", "desktop", "pictures", "music", "videos"):
         if re.search(rf"\b{label}\b", query_low):
             kf = known_folders.get(label.title())
             if kf is not None and is_path_within_roots(kf, roots):
@@ -108,8 +110,8 @@ def search_local_files(
     known_folders: Optional[Dict[str, Path]] = None,
     origin: str = "authenticated_owner",
     cancel_event: Optional[threading.Event] = None,
-    max_depth: int = 5,
-    max_entries: int = 16000,
+    max_depth: int = 6,
+    max_entries: int = 24000,
     max_results: int = 8,
 ) -> FileSearchResult:
     """Search permitted local folders on demand (read-only metadata only; never reads file contents)."""
@@ -132,29 +134,49 @@ def search_local_files(
     q_low = re.sub(r"[\.\!\?,]+$", "", query.lower()).strip()
     kf_map = known_folders or {}
 
-    # Detect explicit "open/find/locate <Known> folder" intent
-    m_folder = re.search(r"\b(?:open|find|locate|show)\s+(?:my\s+|the\s+)?(.+?)\s+(?:folder|directory)\b", q_low)
+    # Detect explicit "open/find/locate <Known> [folder]" intent (works with or without the word "folder"!)
+    kf_aliases = {
+        "downloads": "Downloads",
+        "download": "Downloads",
+        "documents": "Documents",
+        "document": "Documents",
+        "docs": "Documents",
+        "desktop": "Desktop",
+        "pictures": "Pictures",
+        "photos": "Pictures",
+        "music": "Music",
+        "videos": "Videos",
+        "screenshots": "Screenshots",
+    }
+    m_folder = re.search(r"\b(?:open|find|locate|show(?:\s+me)?)\s+(?:my\s+|the\s+)?(.+?)(?:\s+(?:folder|directory))?$", q_low)
+    has_folder_kw = bool(re.search(r"\b(?:folder|directory)\b", q_low))
     if m_folder:
         folder_name = re.sub(r"\s+", " ", m_folder.group(1)).strip()
-        is_open_cmd = q_low.startswith("open ")
+        is_open_cmd = q_low.startswith(("open ", "show "))
+        mapped_lbl = kf_aliases.get(folder_name)
         named_cands = [(r.name.lower(), r) for r in roots] + [
             (_lbl.lower(), kp) for _lbl, kp in kf_map.items() if is_path_within_roots(kp, roots)
         ]
+        if mapped_lbl == "Screenshots" and "Pictures" in kf_map:
+            sc_dir = kf_map["Pictures"] / "Screenshots"
+            if sc_dir.is_dir() and is_path_within_roots(sc_dir, roots):
+                named_cands.append(("screenshots", sc_dir))
         for lbl, cand in named_cands:
-            if (cand.name.lower() == folder_name or lbl == folder_name) and cand.is_dir():
-                if is_open_cmd:
+            if (cand.name.lower() == folder_name or lbl == folder_name or (mapped_lbl and lbl == mapped_lbl.lower())) and cand.is_dir():
+                if is_open_cmd and (has_folder_kw or folder_name in kf_aliases or cand.name.lower() == folder_name):
                     return open_local_target(str(cand), policy, origin=origin, is_dir=True, latency_base_ms=(time.perf_counter() - t0) * 1000.0)
-                st = cand.stat()
-                item = FileMatchItem(1, cand.name, str(cand), True, 0, float(st.st_mtime), _format_mtime(float(st.st_mtime)), 120.0)
-                return FileSearchResult(
-                    True,
-                    "FIND_FILES",
-                    query,
-                    f"Located the {cand.name} folder. Say open option 1 or click it in the Control Center to open it.",
-                    [item],
-                    ambiguous=False,
-                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                )
+                if has_folder_kw:
+                    st = cand.stat()
+                    item = FileMatchItem(1, cand.name, str(cand), True, 0, float(st.st_mtime), _format_mtime(float(st.st_mtime)), 120.0)
+                    return FileSearchResult(
+                        True,
+                        "FIND_FILES",
+                        query,
+                        f"Located the {cand.name} folder. Say open option 1 or click it in the Control Center to open it.",
+                        [item],
+                        ambiguous=False,
+                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    )
 
     wants_folder_only = any(w in q_low for w in ("folder", "directory"))
     wants_latest = any(w in q_low for w in ("latest", "newest", "most recent"))
@@ -167,7 +189,17 @@ def search_local_files(
             break
 
     hint_root = _resolve_root_hint(q_low, roots, kf_map)
-    active_roots = [hint_root] if hint_root is not None else list(roots)
+    if hint_root is not None:
+        active_roots = [hint_root]
+    else:
+        priority_names = {"downloads": 0, "documents": 1, "dokumen": 1, "desktop": 2, "pictures": 3, "gambar": 3, "music": 4, "videos": 5}
+        active_roots = sorted(
+            list(roots),
+            key=lambda p: (
+                2 if p.name.lower() == "onedrive" else (0 if p.name.lower() in priority_names else 1),
+                priority_names.get(p.name.lower(), 50),
+            ),
+        )
 
     raw_tokens = [tok for tok in re.findall(r"[a-z0-9_.-]+", q_low) if len(tok) >= 2]
     search_tokens = [
@@ -182,93 +214,112 @@ def search_local_files(
         active_roots = doc_roots
 
     raw_hits: List[tuple[float, int, str, bool, int, float]] = []
-    scanned = 0
+    search_deadline = t0 + 4.5
+    per_root_cap = max(2500, max_entries // max(1, len(active_roots)))
 
+    # Level-by-level (breadth-first) traversal across ALL active roots; deduplicate dirs (e.g. OneDrive children)
+    from collections import deque  # noqa: PLC0415
+
+    seen_dirs: set[str] = set()
+    queues: List[tuple[Path, "deque[tuple[Path, int]]", int]] = []
     for root in active_roots:
+        if root.is_dir() and not is_sensitive_path(root):
+            try:
+                rkey = str(root.resolve(strict=False)).lower()
+            except OSError:
+                rkey = str(root).lower()
+            if rkey not in seen_dirs:
+                seen_dirs.add(rkey)
+                queues.append((root, deque([(root, 0)]), 0))
+
+    scanned = 0
+    exact_hit_found = False
+    while any(q for _, q, cnt in queues if cnt < per_root_cap) and scanned < max_entries:
         if cancel_event is not None and cancel_event.is_set():
-            return FileSearchResult(False, "FIND_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
-        if not root.is_dir() or is_sensitive_path(root):
-            continue
-
-        base_depth = len(root.parts)
-        for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            return FileSearchResult(False, "SEARCH_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+        if time.perf_counter() >= search_deadline:
+            break
+        for idx_q in range(len(queues)):
+            root, q, root_cnt = queues[idx_q]
+            if not q or root_cnt >= per_root_cap or time.perf_counter() >= search_deadline:
+                continue
+            cur_path, depth = q.popleft()
             if cancel_event is not None and cancel_event.is_set():
-                return FileSearchResult(False, "FIND_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+                return FileSearchResult(False, "SEARCH_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+            try:
+                entries = list(os.scandir(cur_path))
+            except OSError:
+                continue
 
-            cur_path = Path(cur_root)
-            depth = len(cur_path.parts) - base_depth
-            if depth >= max_depth:
-                dirs[:] = []
-            else:
-                dirs[:] = [
-                    d for d in dirs
-                    if d.lower() not in _SKIP_DIR_NAMES
-                    and not d.startswith(".")
-                    and not (d.lower() in {"dist", "build"} and ((cur_path / "app").is_dir() or (cur_path / "NORYX.spec").is_file()))
-                    and not is_sensitive_path(cur_path / d)
-                ]
-
-            # Match subdirectories when folder search or general query
-            if wants_folder_only or search_tokens:
-                for d in dirs:
-                    scanned += 1
-                    if scanned > max_entries:
-                        break
-                    d_low = d.lower()
-                    if search_tokens and not all(tok in d_low for tok in search_tokens):
+            sub_dirs: List[os.DirEntry[str]] = []
+            for ent in entries:
+                scanned += 1
+                root_cnt += 1
+                if scanned % 64 == 0 and cancel_event is not None and cancel_event.is_set():
+                    return FileSearchResult(False, "SEARCH_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+                en_name = ent.name
+                if en_name.startswith("."):
+                    continue
+                fp = Path(ent.path)
+                try:
+                    is_d = ent.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_d:
+                    d_low = en_name.lower()
+                    if d_low in _SKIP_DIR_NAMES or (d_low in {"dist", "build"} and ((cur_path / "app").is_dir() or (cur_path / "NORYX.spec").is_file())):
                         continue
-                    if not search_tokens and not wants_folder_only:
-                        continue
-                    fp = cur_path / d
-                    if not is_path_within_roots(fp, roots) or is_sensitive_path(fp):
+                    if is_sensitive_path(fp) or not is_path_within_roots(fp, roots):
                         continue
                     try:
-                        st = fp.stat()
+                        dkey = str(fp.resolve(strict=False)).lower()
                     except OSError:
+                        dkey = str(fp).lower()
+                    if dkey in seen_dirs:
                         continue
-                    score = 110.0 - depth * 4.0 + (15.0 if m_folder and d_low == m_folder.group(1) else 0.0)
-                    raw_hits.append((score, 1 if wants_folder_only else 0, str(fp), True, 0, float(st.st_mtime)))
-
-            if not wants_folder_only:
-                for fn in files:
-                    scanned += 1
-                    if cancel_event is not None and (scanned % 64 == 0) and cancel_event.is_set():
-                        return FileSearchResult(False, "FIND_FILES", query, "File search cancelled.", [], cancelled=True, latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
-                    if scanned > max_entries:
-                        break
-                    fp = cur_path / fn
-                    if fn.startswith(".") or is_sensitive_path(fp):
+                    seen_dirs.add(dkey)
+                    if depth + 1 < max_depth:
+                        sub_dirs.append(ent)
+                    if wants_folder_only or search_tokens:
+                        if not search_tokens and not wants_folder_only:
+                            continue
+                        if search_tokens and not all(tok in d_low for tok in search_tokens):
+                            continue
+                        try:
+                            st = ent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        score = 110.0 - depth * 4.0 + (15.0 if m_folder and d_low == m_folder.group(1) else 0.0)
+                        raw_hits.append((score, 1 if wants_folder_only else 0, str(fp), True, 0, float(st.st_mtime)))
+                elif not wants_folder_only:
+                    if is_sensitive_path(fp):
                         continue
                     ext = fp.suffix.lower()
                     if ext_filter is not None and ext != ext_filter:
                         continue
                     if wants_recent_list and not search_tokens and ext_filter is None and ext not in _DOC_EXTENSIONS:
                         continue
-
-                    fn_low = fn.lower()
+                    fn_low = en_name.lower()
                     stem_low = fp.stem.lower()
                     if search_tokens:
                         matched_toks = sum(1 for tok in search_tokens if tok in fn_low)
                         if matched_toks == 0:
                             continue
-                        if len(search_tokens) > 1 and matched_toks < len(search_tokens):
-                            # Keep partial only when strong multi-token hit (exclude single common word like 'report' false noise? wait keep ratio >= 0.5)
-                            if (matched_toks / len(search_tokens)) < 0.5:
-                                continue
+                        if len(search_tokens) > 1 and (matched_toks / len(search_tokens)) < 0.5:
+                            continue
                     elif not wants_latest and not wants_recent_list and ext_filter is None:
                         continue
-
                     if not is_path_within_roots(fp, roots):
                         continue
                     try:
-                        st = fp.stat()
+                        st = ent.stat(follow_symlinks=False)
                     except OSError:
                         continue
-
                     phrase = " ".join(search_tokens)
                     score = 0.0
-                    if phrase and stem_low == phrase:
+                    if phrase and (fn_low == phrase or stem_low == phrase):
                         score += 120.0
+                        exact_hit_found = True
                     elif phrase and phrase in stem_low:
                         score += 85.0
                     if search_tokens:
@@ -277,9 +328,12 @@ def search_local_files(
                         score += 20.0
                     score -= depth * 2.5
                     raw_hits.append((score, 0, str(fp), False, int(st.st_size), float(st.st_mtime)))
-
-            if scanned > max_entries:
-                break
+            if root_cnt < per_root_cap:
+                for sd_ent in sub_dirs:
+                    q.append((Path(sd_ent.path), depth + 1))
+            queues[idx_q] = (root, q, root_cnt)
+        if exact_hit_found and not wants_latest and len(raw_hits) >= 1:
+            break
 
     if not raw_hits:
         return FileSearchResult(
@@ -403,7 +457,21 @@ def open_local_target(
         )
 
     try:
-        os.startfile(str(p))  # noqa: S606
+        if is_folder:
+            import subprocess  # noqa: PLC0415
+
+            cflags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            subprocess.Popen(
+                [r"C:\Windows\explorer.exe", str(p)],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=cflags,
+            )
+        else:
+            os.startfile(str(p))  # noqa: S606
     except Exception as exc:
         return FileSearchResult(
             False,
