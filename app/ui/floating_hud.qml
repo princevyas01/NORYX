@@ -8,8 +8,9 @@ Window {
     id: hudWindow
     objectName: "floatingHudWindow"
     title: "NORYX Holographic Entity"
-    width: noryx.hudCompact ? 236 : 316
-    height: noryx.hudCompact ? 236 : 316
+    readonly property int sphereSize: Math.max(150, Math.min(360, Math.round(320 * (noryx.hudScale > 0 ? noryx.hudScale : 0.65))))
+    width: sphereSize + 28
+    height: sphereSize + 36
     visible: false
     color: "transparent"
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -31,8 +32,8 @@ Window {
             objectName: "holoSphereItem"
             anchors.top: parent.top
             anchors.horizontalCenter: parent.horizontalCenter
-            width: noryx.hudCompact ? 196 : 276
-            height: noryx.hudCompact ? 196 : 276
+            width: hudWindow.sphereSize
+            height: hudWindow.sphereSize
 
             MouseArea {
                 id: dragArea
