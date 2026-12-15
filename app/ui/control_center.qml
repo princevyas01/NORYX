@@ -689,6 +689,83 @@ Window {
                             }
                         }
 
+                        // Voice Interaction Modes & Floating HUD Scale (NORYX 2.0)
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 24
+                            Layout.rightMargin: 24
+                            implicitHeight: modeCol.implicitHeight + 20
+                            color: "#0C1017"
+                            border.width: 1
+                            border.color: "#1E2634"
+                            radius: 3
+
+                            ColumnLayout {
+                                id: modeCol
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Text {
+                                        text: "VOICE INTERACTION MODE & FLOATING HUD SIZE"
+                                        color: "#F5B84B"
+                                        font.family: "Consolas"
+                                        font.pixelSize: 11
+                                        font.weight: Font.Bold
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Text {
+                                        text: noryx.interactionModeLabel + "  ·  HUD " + Math.round(noryx.hudScale * 100) + "%"
+                                        color: "#75C694"
+                                        font.family: "Consolas"
+                                        font.pixelSize: 11
+                                    }
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    NoryxButton {
+                                        text: "Mode A: Always-Wake"
+                                        primary: noryx.interactionMode === "always_wake"
+                                        onClicked: noryx.setInteractionMode("always_wake")
+                                    }
+                                    NoryxButton {
+                                        text: "Mode B: Persistent Listen"
+                                        primary: noryx.interactionMode === "persistent_session"
+                                        onClicked: noryx.setInteractionMode("persistent_session")
+                                    }
+                                    NoryxButton {
+                                        text: "Mode C: Push-to-Talk"
+                                        primary: noryx.interactionMode === "push_to_talk"
+                                        onClicked: noryx.setInteractionMode("push_to_talk")
+                                    }
+                                    NoryxButton {
+                                        text: "HUD 50%"
+                                        primary: noryx.hudScale <= 0.55
+                                        onClicked: noryx.setHudScale(0.50)
+                                    }
+                                    NoryxButton {
+                                        text: "HUD 65% (Default)"
+                                        primary: noryx.hudScale > 0.55 && noryx.hudScale <= 0.72
+                                        onClicked: noryx.setHudScale(0.65)
+                                    }
+                                    NoryxButton {
+                                        text: "HUD 80%"
+                                        primary: noryx.hudScale > 0.72 && noryx.hudScale <= 0.90
+                                        onClicked: noryx.setHudScale(0.80)
+                                    }
+                                    NoryxButton {
+                                        text: "HUD 100%"
+                                        primary: noryx.hudScale > 0.90
+                                        onClicked: noryx.setHudScale(1.0)
+                                    }
+                                }
+                            }
+                        }
+
                         // Live Input-Level Meter (Real 16 kHz Pipeline RMS / dBFS)
                         ColumnLayout {
                             Layout.fillWidth: true
@@ -1168,6 +1245,9 @@ Window {
                                             Layout.fillWidth: true
                                         }
                                         Text {
+                                            objectName: "lastAnswerOutput"
+                                            Accessible.role: Accessible.StaticText
+                                            Accessible.name: text
                                             text: noryx.lastAnswerText !== "" ? noryx.lastAnswerText : "No local response generated yet."
                                             color: "#E8EFF8"
                                             font.family: "Segoe UI"
@@ -2373,6 +2453,52 @@ Window {
                             }
                         }
 
+                        // Public External Browser Research Toggle (NORYX 2.0 Explicit Read-Only Web Gate)
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 24
+                            Layout.rightMargin: 24
+                            implicitHeight: browserPermRow.implicitHeight + 18
+                            color: "#0C1017"
+                            border.width: 1
+                            border.color: noryx.externalBrowserResearch ? "#3E6B4F" : "#4A3A24"
+                            radius: 3
+
+                            RowLayout {
+                                id: browserPermRow
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 12
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 3
+                                    Text {
+                                        text: "PUBLIC BROWSER RESEARCH (READ-ONLY ISOLATED NORYX PROFILE)"
+                                        color: "#F5B84B"
+                                        font.family: "Consolas"
+                                        font.pixelSize: 11
+                                        font.weight: Font.Bold
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: noryx.externalBrowserResearch
+                                              ? "Enabled: NORYX can search public topics in an isolated browser profile and compare websites. Private files, emails, calls, passwords, and remote uploads remain strictly blocked."
+                                              : "Disabled: Offline Local-Only Mode enforced — external websites and web searches are blocked."
+                                        color: "#9AA5B8"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                NoryxButton {
+                                    text: noryx.externalBrowserResearch ? "Public Research: ON" : "Public Research: OFF"
+                                    primary: noryx.externalBrowserResearch
+                                    onClicked: noryx.setExternalBrowserResearch(!noryx.externalBrowserResearch)
+                                }
+                            }
+                        }
+
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.leftMargin: 24
@@ -2455,10 +2581,8 @@ Window {
                                 value: noryx.sysAvailGb.toFixed(2) + " GB free of " + noryx.sysTotalGb.toFixed(2) + " GB (" + noryx.sysUsedPct.toFixed(1) + "% used)"
                             }
                             MetricRow {
-                                label: "OS Memory Safety Reserve (3.0 GB)"
-                                value: noryx.safetyReserveOk
-                                       ? "HEALTHY (>= 3.0 GB free)"
-                                       : (noryx.adaptiveRamMode ? "ADAPTIVE COMMIT HEADROOM ACTIVE" : "LOW MEMORY PRESSURE")
+                                label: "OS Memory Policy Tier (Production Reserve 3.0 GB)"
+                                value: noryx.memoryTierSummary
                                 valueColor: noryx.safetyReserveOk ? "#75C694" : (noryx.adaptiveRamMode ? "#E5B567" : "#DF7D6C")
                             }
                             RowLayout {
