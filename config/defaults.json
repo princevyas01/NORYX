@@ -30,10 +30,10 @@
     "vad_model_path": "models/asr/silero_vad.onnx",
     "model_dir": "models/asr/sherpa-onnx-whisper-base.en",
     "num_threads": 2,
-    "vad_threshold": 0.38,
-    "end_silence_seconds": 0.55,
-    "initial_wait_seconds": 2.8,
-    "max_utterance_seconds": 9.0,
+    "vad_threshold": 0.40,
+    "end_silence_seconds": 0.90,
+    "initial_wait_seconds": 3.2,
+    "max_utterance_seconds": 12.0,
     "pre_wake_seconds": 1.6,
     "idle_unload_seconds": 90
   },
@@ -53,15 +53,23 @@
     "sample_rate_hz": 16000,
     "channels": 1,
     "ring_buffer_seconds": 6.0,
-    "hotkey": "Ctrl+Alt+M"
+    "hotkey": "Ctrl+Alt+M",
+    "interaction_mode": "always_wake"
   },
   "performance": {
     "hud_target_fps": 28,
+    "hud_scale": 0.65,
     "suspend_hud_render_when_hidden": true,
     "os_safety_reserve_mb": 3072,
+    "soft_adaptive_reserve_mb": 1536,
     "llm_idle_unload_seconds": 120,
     "asr_idle_unload_seconds": 90,
     "tts_idle_unload_seconds": 240
+  },
+  "browser": {
+    "external_research_enabled": true,
+    "search_engine": "duckduckgo",
+    "max_sources": 3
   },
   "files": {
     "permitted_search_roots": []
