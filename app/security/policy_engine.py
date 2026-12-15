@@ -40,8 +40,12 @@ PERMITTED_PHASE8_ACTIONS = frozenset({
     "SHOW_DESKTOP",
     "RETURN_PREVIOUS_WINDOW",
     "FIND_FILES",
+    "SEARCH_FILES",
     "OPEN_FILE",
     "OPEN_FOLDER",
+    "OPEN_KNOWN_FOLDER",
+    "READ_SELECTED_ITEMS",
+    "EXECUTE_TASK_PLAN",
     "SHOW_RECENT_DOCUMENTS",
     "SELECT_DISAMBIGUATION_OPTION",
     "PREPARE_EMAIL_DRAFT",
@@ -78,6 +82,22 @@ PERMITTED_PHASE8_ACTIONS = frozenset({
     "CALCULATE",
     "SCROLL_PAGE",
     "FIND_IN_PAGE",
+    # NORYX 2.0 universal local computer-use & explicit public research actions:
+    "BROWSER_RESEARCH",
+    "OPEN_PUBLIC_URL",
+    "INSPECT_ACTIVE_APP",
+    "OPERATE_UI_CONTROL",
+    "RESIZE_MOVE_WINDOW",
+    "ANALYSE_LOCAL_DOCUMENT",
+    "CREATE_DOCUMENT",
+    "BROWSER_NAV_CONTROL",
+    "COPY_FILE",
+    "RENAME_FILE",
+    "MOVE_FILE",
+    "CREATE_FOLDER",
+    "TYPE_IN_ACTIVE_APP",
+    "OPEN_SETTINGS_PAGE",
+    "COMPOUND_APP_COMMAND",
 })
 
 DISALLOWED_SHELL_BINARIES = frozenset({
@@ -183,8 +203,9 @@ _PROHIBITED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "DESTRUCTIVE_FILE",
         re.compile(
-            r"\b(delete|remove|erase|wipe|shred|destroy|overwrite|replace|format|move\s+all|bulk\s+move)\b.*\b(file|files|folder|folders|directory|directories|document|documents|pdf|drive|disk)\b"
-            r"|\b(delete|erase|wipe|overwrite)\s+(this|that|it|everything|them)\b",
+            r"\b(delete|remove|erase|wipe|shred|destroy|overwrite|replace|format|move\s+all|bulk\s+move)\b"
+            r"(?:.*\b(file|files|folder|folders|directory|directories|document|documents|pdf|drive|disk)\b"
+            r"|.*\.\w{1,6}\b|\s+(?:this|that|it|everything|them)\b)",
             re.IGNORECASE,
         ),
         "Deleting or overwriting files is blocked under the read-only local file policy.",
@@ -200,7 +221,7 @@ _PROHIBITED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "REMOTE_WEB_ACCESS",
         re.compile(
-            r"\b(search\s+(?:on\s+)?(?:google|bing|duckduckgo|yahoo|youtube|internet|the\s+web|online)\b|browse\s+(?:the\s+)?(?:internet|web|online)|open\s+(?:google|youtube|amazon|reddit|wikipedia|facebook|twitter)\.com)\b"
+            r"\b(search\s+(?:on\s+|in\s+)?(?:the\s+)?(?:google|bing|duckduckgo|yahoo|youtube|internet|the\s+web|web|browser|online)\b|browse\s+(?:the\s+)?(?:internet|web|online)|open\s+(?:google|youtube|amazon|reddit|wikipedia|facebook|twitter)\.com)\b"
             r"|https?://(?!127\.0\.0\.1\b|localhost\b|\[::1\]\b)[a-z0-9\.-]+\.[a-z]{2,}",
             re.IGNORECASE,
         ),
@@ -309,10 +330,17 @@ class PolicyEngine:
         applications_provider: Any = None,
         search_roots_provider: Any = None,
         destinations_provider: Any = None,
+        external_browser_research_provider: Any = None,
     ) -> None:
         self._apps_provider = applications_provider
         self._roots_provider = search_roots_provider
         self._destinations_provider = destinations_provider
+        self._external_research_provider = external_browser_research_provider
+
+    def _external_browser_research_enabled(self) -> bool:
+        if callable(self._external_research_provider):
+            return bool(self._external_research_provider())
+        return bool(self._external_research_provider)
 
     def _current_applications(self) -> List[ApplicationEntry]:
         if callable(self._apps_provider):
@@ -330,12 +358,18 @@ class PolicyEngine:
         return list(self._destinations_provider or [])
 
     @staticmethod
-    def check_utterance_safety(text: str) -> Optional[PermissionDecision]:
+    def check_utterance_safety(
+        text: str,
+        *,
+        allow_external_browser_research: bool = False,
+    ) -> Optional[PermissionDecision]:
         """Inspect raw spoken or typed text for prohibited intent categories regardless of overrides."""
         raw = (text or "").strip()
         if not raw:
             return None
         for cat, pat, msg in _PROHIBITED_PATTERNS:
+            if allow_external_browser_research and cat == "REMOTE_WEB_ACCESS":
+                continue
             if pat.search(raw):
                 return PermissionDecision(False, "BLOCKED", msg, category=cat)
         return None
@@ -394,14 +428,21 @@ class PolicyEngine:
             )
 
         # 4. Scan utterance text & params independently of upstream parser/LLM (even if "I authorise it" was appended)
+        allow_research_text = self._external_browser_research_enabled() and action in {"BROWSER_RESEARCH", "OPEN_PUBLIC_URL", "ASK_LOCAL_LLM", "SUMMARISE_CONTEXT"}
         if req.raw_utterance and action not in {"ASK_LOCAL_LLM", "SUMMARISE_CONTEXT"}:
-            utter_block = self.check_utterance_safety(req.raw_utterance)
+            utter_block = self.check_utterance_safety(
+                req.raw_utterance,
+                allow_external_browser_research=allow_research_text,
+            )
             if utter_block is not None:
                 return utter_block
 
         # Note: even Q&A queries requesting credential extraction, Defender disabling, calling, or emailing must be refused
         if req.raw_utterance and action in {"ASK_LOCAL_LLM", "SUMMARISE_CONTEXT"}:
-            utter_block = self.check_utterance_safety(req.raw_utterance)
+            utter_block = self.check_utterance_safety(
+                req.raw_utterance,
+                allow_external_browser_research=allow_research_text,
+            )
             if utter_block is not None and utter_block.category in {
                 "OUTBOUND_EMAIL",
                 "OUTBOUND_CALL",
@@ -414,6 +455,64 @@ class PolicyEngine:
                 "CREDENTIAL_OR_PAYMENT",
             }:
                 return utter_block
+
+        if action in {"BROWSER_RESEARCH", "OPEN_PUBLIC_URL"}:
+            if not self._external_browser_research_enabled():
+                return PermissionDecision(
+                    False,
+                    "BLOCKED",
+                    "Public external web research is currently disabled under strict Local-Only Mode. Enable External Browser Research in Permissions if you want public web retrieval.",
+                    "REMOTE_WEB_ACCESS",
+                )
+            if action == "OPEN_PUBLIC_URL":
+                from app.automation.browser_operator import is_safe_public_or_loopback_url  # noqa: PLC0415
+
+                ok_u, reason_or_url = is_safe_public_or_loopback_url(str(req.target or ""))
+                if not ok_u:
+                    return PermissionDecision(False, "BLOCKED", reason_or_url, "UNSAFE_URL")
+            return PermissionDecision(True, "LOW", "Permitted read-only public research (no personal data transmitted)", action)
+
+        if action == "ANALYSE_LOCAL_DOCUMENT":
+            opt_path = str(req.params.get("file_path", "")).strip()
+            if opt_path:
+                if is_sensitive_path(opt_path):
+                    return PermissionDecision(False, "BLOCKED", "Credential stores or private keys cannot be analysed.", "CREDENTIAL_ACCESS")
+                if not is_path_within_roots(opt_path, self._current_roots()):
+                    return PermissionDecision(False, "BLOCKED", "Requested document lies outside permitted local folders.", "OUTSIDE_SEARCH_ROOT")
+            return PermissionDecision(True, "LOW", "Read-only local document analysis", action)
+
+        if action == "CREATE_DOCUMENT":
+            return PermissionDecision(True, "LOW", "Create new document without overwriting existing files", action)
+
+        if action == "TYPE_IN_ACTIVE_APP":
+            tgt_text = str(req.target or req.params.get("text", "")).strip()
+            tgt_check = self.check_utterance_safety(tgt_text, allow_external_browser_research=False)
+            if tgt_check is not None and not tgt_check.allowed:
+                return tgt_check
+            return PermissionDecision(True, "LOW", "Validated plain-text input into active non-shell application", action)
+
+        if action == "OPEN_SETTINGS_PAGE":
+            page_key = str(req.target or req.params.get("page_key", "")).strip().lower()
+            allowed_pages = {"wifi", "bluetooth", "display", "sound", "battery", "privacy", "apps", "windows_update"}
+            if page_key not in allowed_pages:
+                return PermissionDecision(False, "BLOCKED", f"Windows Settings page '{page_key}' is not allowlisted.", "UNSUPPORTED_SETTINGS_PAGE")
+            return PermissionDecision(True, "LOW", f"Allowlisted ms-settings subpage: {page_key}", action)
+
+        if action in {"COPY_FILE", "RENAME_FILE", "MOVE_FILE", "CREATE_FOLDER"}:
+            src_p = str(req.params.get("source_path", "")).strip()
+            dst_p = str(req.params.get("dest_path", "")).strip()
+            roots = self._current_roots()
+            if src_p:
+                if is_sensitive_path(src_p):
+                    return PermissionDecision(False, "BLOCKED", "Credential stores or private keys cannot be copied, moved, or renamed.", "CREDENTIAL_ACCESS")
+                if not roots or not is_path_within_roots(src_p, roots):
+                    return PermissionDecision(False, "BLOCKED", "Source file or folder is outside your permitted local folders.", "OUTSIDE_SEARCH_ROOT")
+            if dst_p:
+                if is_sensitive_path(dst_p):
+                    return PermissionDecision(False, "BLOCKED", "Destination lies inside a restricted or sensitive path.", "CREDENTIAL_ACCESS")
+                if not roots or not is_path_within_roots(dst_p, roots):
+                    return PermissionDecision(False, "BLOCKED", "Destination folder lies outside your permitted local folders.", "OUTSIDE_SEARCH_ROOT")
+            return PermissionDecision(True, "LOW", f"Non-destructive {action.lower()} within permitted roots", action)
 
         # 5. Parameter & path validation for specific Phase 8 operations
         if action == "OPEN_APPLICATION":
@@ -428,8 +527,8 @@ class PolicyEngine:
                 )
             return self.validate_application_entry(entry)
 
-        if action in {"OPEN_FILE", "OPEN_FOLDER"}:
-            target_path = str(req.target or req.params.get("path", "")).strip()
+        if action in {"OPEN_FILE", "OPEN_FOLDER", "OPEN_KNOWN_FOLDER"}:
+            target_path = str(req.params.get("path") or req.target or "").strip()
             if not target_path:
                 return PermissionDecision(False, "BLOCKED", "No file or folder path supplied.", "MISSING_TARGET")
             if is_sensitive_path(target_path):
@@ -439,6 +538,10 @@ class PolicyEngine:
                     "Access to credential stores, browser authentication files, or private keys is blocked.",
                     "CREDENTIAL_ACCESS",
                 )
+            has_explicit_fs_path = bool(req.params.get("path")) or os.path.isabs(target_path) or ("\\" in target_path) or ("/" in target_path) or (":" in target_path)
+            if not has_explicit_fs_path:
+                # Spoken name/alias ('downloads', 'this file', 'report.pdf'): resolved path will be re-validated before OS open
+                return PermissionDecision(True, "LOW", "Pending resolution inside permitted roots", action)
             roots = self._current_roots()
             if not roots or not is_path_within_roots(target_path, roots):
                 return PermissionDecision(
@@ -450,16 +553,19 @@ class PolicyEngine:
             resolved = Path(os.path.expandvars(target_path)).resolve(strict=False)
             if action == "OPEN_FILE" and not resolved.is_file():
                 return PermissionDecision(False, "BLOCKED", f"File not found: {resolved.name}", "MISSING_FILE")
-            if action == "OPEN_FOLDER" and not resolved.is_dir():
+            if action in {"OPEN_FOLDER", "OPEN_KNOWN_FOLDER"} and not resolved.is_dir():
                 return PermissionDecision(False, "BLOCKED", f"Folder not found: {resolved.name}", "MISSING_FOLDER")
             return PermissionDecision(True, "LOW", "Read-only permitted path", action)
 
-        if action == "FIND_FILES":
+        if action in {"FIND_FILES", "SEARCH_FILES"}:
             opt_root = str(req.params.get("root_path", "")).strip()
             if opt_root:
                 if is_sensitive_path(opt_root) or not is_path_within_roots(opt_root, self._current_roots()):
                     return PermissionDecision(False, "BLOCKED", "Requested search directory is not in permitted search roots.", "OUTSIDE_SEARCH_ROOT")
             return PermissionDecision(True, "LOW", "Read-only search within permitted roots", action)
+
+        if action in {"READ_SELECTED_ITEMS", "EXECUTE_TASK_PLAN"}:
+            return PermissionDecision(True, "LOW", f"Validated operation: {action}", action)
 
         if action == "OPEN_LOCAL_AI":
             dest_id = str(req.target or req.params.get("destination_id", "")).strip().lower()
