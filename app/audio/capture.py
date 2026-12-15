@@ -193,6 +193,13 @@ class SharedAudioCapture(QObject):
         """Attach a single non-blocking 16 kHz mono float32 frame consumer (e.g. KWS)."""
         self._pcm_sink = callback
 
+    def clear_buffer(self) -> None:
+        """Discard temporary queued and ring-buffer audio without tearing down WASAPI."""
+        self._drain_queue()
+        if self._resampler is not None:
+            self._resampler.reset()
+        self._ring_buffer.clear()
+
     def _open_stream_for_device(self, dev: AudioDeviceInfo) -> tuple[sd.InputStream, int, int]:
         """Try opening native WASAPI rate & channels without fragile conversions."""
         candidates = [
