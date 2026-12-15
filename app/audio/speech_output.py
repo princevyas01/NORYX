@@ -532,10 +532,14 @@ class SpeechOutputManager(QObject):
         self._ack_cache: "OrderedDict[tuple[str, float, str], tuple[np.ndarray, int]]" = OrderedDict()
 
         self._lock = threading.RLock()
+        self._speech_seq = 0
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
+        self._shutting_down = False
+        self._warmup_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
+        self._active_stream: Any = None
         self._playback_state = "idle"  # idle | speaking | paused
         self._active_detail = "Ready"
         self._last_ttfa_ms = 0.0
@@ -758,18 +762,25 @@ class SpeechOutputManager(QObject):
 
     def preload_selected_async(self) -> None:
         """Warm the active local TTS engine in the background so first speech responds quickly."""
+        if self._shutting_down:
+            return
         cand = self.selected_voice
         if cand is None:
             return
 
         def _warm() -> None:
             try:
+                if self._shutting_down:
+                    return
                 with self._lock:
-                    self._ensure_backend(cand)
+                    if not self._shutting_down:
+                        self._ensure_backend(cand)
             except Exception:
                 pass
 
-        threading.Thread(target=_warm, daemon=True, name="noryx-tts-warmup").start()
+        t = threading.Thread(target=_warm, daemon=True, name="noryx-tts-warmup")
+        self._warmup_thread = t
+        t.start()
 
     def _synthesize_sentence(self, cand: VoiceCandidate, sentence: str, speed: float) -> tuple[np.ndarray, int, float, float]:
         cache_key = (cand.key, round(speed, 2), sentence)
@@ -808,17 +819,20 @@ class SpeechOutputManager(QObject):
             return False
 
         self.stop_speaking(_emit_idle=False)
-        self._stop_event.clear()
+        stop_ev = threading.Event()
         self._pause_event.set()
         self._endpoint_summary = self._probe_endpoint()
         with self._lock:
+            self._speech_seq += 1
+            speech_id = self._speech_seq
+            self._stop_event = stop_ev
             self._playback_state = "speaking"
             self._active_detail = f"{cand.display_name} ({len(sentences)} sentence{'s' if len(sentences) != 1 else ''})"
         self.speechStateChanged.emit("speaking", self._active_detail)
 
         t = threading.Thread(
             target=self._run_speech_pipeline,
-            args=(cand, sentences, self._speed, self._clarity_enabled),
+            args=(cand, sentences, self._speed, self._clarity_enabled, speech_id, stop_ev),
             name="noryx-live-tts",
             daemon=True,
         )
@@ -850,21 +864,39 @@ class SpeechOutputManager(QObject):
 
     def stop_speaking(self, *, _emit_idle: bool = True) -> None:
         """Immediately halt playback and cancel all remaining queued sentences."""
-        self._stop_event.set()
-        self._pause_event.set()
         with self._lock:
+            self._speech_seq += 1
+            seq_at_stop = self._speech_seq
+            self._stop_event.set()
+            self._pause_event.set()
             t = self._worker_thread
+            st = self._active_stream
+        if st is not None:
+            try:
+                st.abort()
+            except Exception:
+                try:
+                    st.stop()
+                except Exception:
+                    pass
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
         with self._lock:
-            self._playback_state = "idle"
-            self._active_detail = "Ready"
-        self.amplitudeChanged.emit(0.0)
-        if _emit_idle:
-            self.speechStateChanged.emit("idle", "Ready")
+            is_latest = (self._speech_seq == seq_at_stop)
+            if is_latest:
+                self._playback_state = "idle"
+                self._active_detail = "Ready"
+        if is_latest and not self._shutting_down:
+            self.amplitudeChanged.emit(0.0)
+            if _emit_idle:
+                self.speechStateChanged.emit("idle", "Ready")
 
     def shutdown(self) -> None:
-        self.stop_speaking()
+        self._shutting_down = True
+        self.stop_speaking(_emit_idle=False)
+        wt = self._warmup_thread
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=1.5)
         self._unload_backends()
 
     def _open_stream(self, ep: OutputEndpointSpec) -> Any:
@@ -892,7 +924,10 @@ class SpeechOutputManager(QObject):
         sentences: List[str],
         speed: float,
         clarity: bool,
+        speech_id: int = 0,
+        stop_ev: Optional[threading.Event] = None,
     ) -> None:
+        ev = stop_ev or self._stop_event
         ep = (
             resolve_wasapi_output(24000)
             if self._stream_factory is None
@@ -904,16 +939,27 @@ class SpeechOutputManager(QObject):
         def _producer() -> None:
             try:
                 for sent in sentences:
-                    if self._stop_event.is_set():
+                    if ev.is_set():
                         break
                     arr, sr, ttfa, tot = self._synthesize_sentence(cand, sent, speed)
-                    if self._stop_event.is_set():
+                    if ev.is_set():
                         break
-                    pcm_q.put((arr, sr, ttfa, tot))
+                    while not ev.is_set():
+                        try:
+                            pcm_q.put((arr, sr, ttfa, tot), timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
             except Exception as exc:
                 synth_err.append(str(exc))
             finally:
-                pcm_q.put(None)
+                while True:
+                    try:
+                        pcm_q.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        if ev.is_set():
+                            break
 
         prod = threading.Thread(target=_producer, name="noryx-tts-synth", daemon=True)
         prod.start()
@@ -924,9 +970,14 @@ class SpeechOutputManager(QObject):
         try:
             stream = self._open_stream(ep)
             stream.start()
+            with self._lock:
+                self._active_stream = stream
             try:
-                while not self._stop_event.is_set():
-                    item = pcm_q.get()
+                while not ev.is_set():
+                    try:
+                        item = pcm_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
                     if item is None:
                         break
                     arr, sr, ttfa, tot = item
@@ -935,15 +986,15 @@ class SpeechOutputManager(QObject):
                     total_synth_ms += tot
                     start_vol = max(0.05, self._volume)
                     frames = self._prepare_frames(arr, sr, ep, clarity)
-                    block = 2048 if ep.sample_rate >= 44100 else 1024
+                    block = 1024 if ep.sample_rate >= 44100 else 512
                     pos = 0
                     total = frames.shape[0]
-                    while pos < total and not self._stop_event.is_set():
+                    while pos < total and not ev.is_set():
                         if not self._pause_event.is_set():
                             self.amplitudeChanged.emit(0.0)
-                            while not self._pause_event.is_set() and not self._stop_event.is_set():
+                            while not self._pause_event.is_set() and not ev.is_set():
                                 time.sleep(0.03)
-                            if self._stop_event.is_set():
+                            if ev.is_set():
                                 break
                         chunk = frames[pos : pos + block]
                         pos += chunk.shape[0]
@@ -954,13 +1005,16 @@ class SpeechOutputManager(QObject):
                         stream.write(live_chunk)
                     idx += 1
                     # Brief natural inter-sentence breathing pause
-                    if not self._stop_event.is_set() and idx < len(sentences):
+                    if not ev.is_set() and idx < len(sentences):
                         self.amplitudeChanged.emit(0.0)
                         for _ in range(4):
-                            if self._stop_event.is_set():
+                            if ev.is_set():
                                 break
                             time.sleep(0.045)
             finally:
+                with self._lock:
+                    if self._active_stream is stream:
+                        self._active_stream = None
                 try:
                     stream.stop()
                 except Exception:
@@ -973,15 +1027,21 @@ class SpeechOutputManager(QObject):
             synth_err.append(str(exc))
 
         prod.join(timeout=1.5)
-        if synth_err and not self._stop_event.is_set():
-            self.speechError.emit(synth_err[0])
-        elif first_ttfa is not None and not self._stop_event.is_set():
-            self._last_ttfa_ms = round(first_ttfa, 1)
-            self._last_synth_ms = round(total_synth_ms, 1)
-            self.metricsMeasured.emit(self._last_ttfa_ms, self._last_synth_ms)
         with self._lock:
-            self._playback_state = "idle"
-            self._active_detail = "Ready"
-            self._last_used_mono = time.monotonic()
-        self.amplitudeChanged.emit(0.0)
-        self.speechStateChanged.emit("idle", "Ready")
+            is_current = (speech_id == 0 or speech_id == self._speech_seq)
+        if not self._shutting_down and is_current:
+            if synth_err and not ev.is_set():
+                self.speechError.emit(synth_err[0])
+            elif first_ttfa is not None and not ev.is_set():
+                self._last_ttfa_ms = round(first_ttfa, 1)
+                self._last_synth_ms = round(total_synth_ms, 1)
+                self.metricsMeasured.emit(self._last_ttfa_ms, self._last_synth_ms)
+        with self._lock:
+            is_current = (speech_id == 0 or speech_id == self._speech_seq)
+            if is_current:
+                self._playback_state = "idle"
+                self._active_detail = "Ready"
+                self._last_used_mono = time.monotonic()
+        if is_current and not self._shutting_down:
+            self.amplitudeChanged.emit(0.0)
+            self.speechStateChanged.emit("idle", "Ready")
