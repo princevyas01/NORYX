@@ -151,7 +151,7 @@ class CommandCaptureSession:
                 now = time.perf_counter()
                 # Use both Silero speech detector and envelope backup to prevent cutoff on soft speech
                 rms = float(np.sqrt(np.mean(win * win)))
-                if self._vad.is_speech_detected() or rms >= 0.010:
+                if self._vad.is_speech_detected() or rms >= 0.013:
                     self._speech_seen = True
                     self._last_speech_at = now
 
