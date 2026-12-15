@@ -11,6 +11,9 @@ Rectangle {
     Layout.fillWidth: true
     color: active ? "#151B24" : (mouseArea.containsMouse ? "#10151D" : "transparent")
     radius: 4
+    Accessible.role: Accessible.Button
+    Accessible.name: root.label
+    Accessible.onPressAction: root.clicked()
 
     Rectangle {
         anchors.left: parent.left
