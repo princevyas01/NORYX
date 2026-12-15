@@ -101,7 +101,7 @@ def create_runtime(
 
     icon_ico = resource_root / "assets" / "icons" / "noryx.ico"
     icon_png = resource_root / "assets" / "icons" / "noryx_tray.png"
-    if icon_ico.is_file():
+    if icon_ico.is_file() and hasattr(app, "setWindowIcon"):
         app.setWindowIcon(QIcon(str(icon_ico)))
 
     qmlRegisterType(HoloEntityItem, "Noryx.Visual", 1, 0, "HoloEntity")
@@ -170,7 +170,7 @@ def create_runtime(
         QwenConfig(
             server_exe=project_root / "models" / "llm" / "llama-cpp" / "llama-server.exe",
             model_path=project_root / "models" / "llm" / "Qwen3-0.6B-Q4_0.gguf",
-            ctx_size=1024,
+            ctx_size=2048,
             threads=4,
             reasoning_budget=96,
             idle_unload_seconds=int(perf_cfg.get("llm_idle_unload_seconds", 60)),
@@ -248,6 +248,10 @@ def create_runtime(
     def handle_exit() -> None:
         controller.shutdown()
         tray.hide()
+        control_win.close()
+        hud_win.close()
+        app.processEvents()
+        engine.deleteLater()
         app.quit()
 
     tray = TrayController(
