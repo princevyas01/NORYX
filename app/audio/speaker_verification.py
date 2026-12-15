@@ -216,6 +216,9 @@ class SpeakerVerifier(QObject):
         rms = float(np.sqrt(np.mean(voiced * voiced)))
         if rms < 0.004:
             return None, voiced_s, f"Microphone input too quiet (RMS {rms:.4f})"
+        if rms < 0.08:
+            gain = min(6.0, 0.08 / rms)
+            voiced = np.ascontiguousarray(np.clip(voiced * gain, -0.95, 0.95), dtype=np.float32)
 
         st = self._extractor.create_stream()
         st.accept_waveform(16000, voiced)
