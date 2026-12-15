@@ -148,6 +148,7 @@ class ConfigManager:
         self.defaults: Dict[str, Any] = {}
         self.applications: List[ApplicationEntry] = []
         self._discovered_apps: Optional[List[ApplicationEntry]] = None
+        self._discovered_epoch: int = -1
         self.search_roots: List[Path] = []
         self.known_folders: Dict[str, Path] = {}
         self.local_destinations: Dict[str, Any] = {}
@@ -188,19 +189,33 @@ class ConfigManager:
     @property
     def all_applications(self) -> List[ApplicationEntry]:
         """Return curated/user applications merged dynamically with discovered Windows apps."""
-        if self._discovered_apps is None:
-            from app.automation.app_launcher import discover_all_system_entries
+        from app.automation.app_launcher import discover_all_system_entries, get_start_apps_cache_epoch
 
+        cur_epoch = get_start_apps_cache_epoch()
+        if self._discovered_apps is None or self._discovered_epoch != cur_epoch:
             curated_ids = {a.id.lower() for a in self.applications}
             self._discovered_apps = discover_all_system_entries(exclude_ids=curated_ids)
+            self._discovered_epoch = cur_epoch
         return list(self.applications) + list(self._discovered_apps)
+
+    def refresh_discovered_applications(self) -> List[ApplicationEntry]:
+        """Rescan Start Menu / Windows app registry so newly installed apps launch without restarting NORYX."""
+        self._discovered_apps = None
+        return self.all_applications
 
     def _default_search_roots(self) -> List[Path]:
         roots: List[Path] = []
-        for label in ("Desktop", "Documents", "Downloads"):
+        for label in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"):
             p = self.known_folders.get(label)
             if p is not None and p.is_dir():
                 roots.append(p.resolve())
+        one_drive = Path.home() / "OneDrive"
+        if one_drive.is_dir():
+            roots.append(one_drive.resolve())
+        for sub_name in ("Projects", "Work", "Workspace", "Study", "Notes", "Books"):
+            sub_p = Path.home() / sub_name
+            if sub_p.is_dir():
+                roots.append(sub_p.resolve())
         for raw in self.defaults.get("files", {}).get("permitted_search_roots", []):
             p = Path(os.path.expandvars(str(raw)))
             if p.is_dir():
