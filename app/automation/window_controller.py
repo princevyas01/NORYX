@@ -49,6 +49,9 @@ _APP_WINDOW_MATCHERS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[st
     "calculator": (("calculatorapp.exe", "applicationframehost.exe"), (), ("calculator",)),
     "explorer": (("explorer.exe",), ("CabinetWClass", "ExploreWClass"), ()),
     "settings": (("systemsettings.exe", "applicationframehost.exe"), (), ("settings",)),
+    "notepad": (("notepad.exe",), (), ("notepad",)),
+    "paint": (("mspaint.exe",), (), ("paint",)),
+    "clock": (("time.exe", "applicationframehost.exe"), (), ("clock",)),
 }
 
 
@@ -117,38 +120,19 @@ def _run_bounded(
     timeout_s: float = 2.5,
     cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[bool, Any, bool, bool]:
-    """Run COM/UIA work on a daemon thread without blocking callers or leaking waits on hung windows."""
-    done = threading.Event()
-    box: Dict[str, Any] = {"ok": False, "value": None, "err": None}
+    """Run COM/UIA work on the persistent UIA STA thread without tearing down COM apartments during GC."""
+    if cancel_event is not None and cancel_event.is_set():
+        return False, None, False, True
+    from app.automation.ui_inspector import _UIA_WORKER  # noqa: PLC0415
 
-    def _target() -> None:
-        com_ok = False
-        try:
-            pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
-            com_ok = True
-            box["value"] = fn()
-            box["ok"] = True
-        except Exception as exc:
-            box["err"] = exc
-        finally:
-            if com_ok:
-                try:
-                    pythoncom.CoUninitialize()
-                except Exception:
-                    pass
-            done.set()
-
-    t = threading.Thread(target=_target, name="noryx-win-op", daemon=True)
-    t.start()
-    deadline = time.monotonic() + max(0.25, float(timeout_s))
-    while time.monotonic() < deadline:
-        if cancel_event is not None and cancel_event.is_set():
-            return False, None, False, True
-        if done.wait(timeout=0.05):
-            if box["ok"]:
-                return True, box["value"], False, False
-            return False, box["err"], False, False
-    return False, TimeoutError("Window operation timed out"), True, False
+    ok, val, timed_out, err = _UIA_WORKER.run(fn, timeout_s=max(0.25, float(timeout_s)))
+    if cancel_event is not None and cancel_event.is_set():
+        return False, None, False, True
+    if timed_out:
+        return False, TimeoutError("Window operation timed out"), True, False
+    if ok:
+        return True, val, False, False
+    return False, RuntimeError(err or "Window operation failed"), False, False
 
 
 def _read_window_info(hwnd: int, proc_cache: Dict[int, str], *, exclude_pid: int = 0) -> Optional[WindowInfo]:
@@ -332,15 +316,24 @@ class WindowController:
                 matched.append(w)
             return matched
 
-        # Generic registered app matching by exe filename, process_hints, or display_name
+        # Generic registered app matching by exe filename, process_hints, id slug, or display_name
         exe_names = {h.lower() for h in entry.process_hints}
         if not entry.is_uri and entry.resolved_target:
             exe_names.add(Path(entry.resolved_target).name.lower())
         disp_low = entry.display_name.lower()
+        slug_low = entry.id.lower().split(":", 1)[-1]
         matched = []
         for w in wins:
-            if w.process_name.lower() in exe_names or disp_low in w.title.lower():
+            p_low = w.process_name.lower()
+            p_stem = p_low.removesuffix(".exe")
+            t_low = w.title.lower()
+            if (
+                p_low in exe_names
+                or disp_low in t_low
+                or (len(slug_low) >= 3 and (slug_low == p_stem or slug_low in t_low))
+            ):
                 matched.append(w)
+        matched.sort(key=lambda w: (w.is_minimized, len(w.title) == 0))
         return matched
 
     def resolve_target_window(
@@ -356,15 +349,35 @@ class WindowController:
             for w in wins:
                 if w.hwnd == hwnd:
                     return w
+            return None
         if app_entry is not None:
             hits = self._match_windows_for_app(wins, app_entry)
             if hits:
+                fg_h = int(user32.GetForegroundWindow() or 0)
+                for h in hits:
+                    if h.hwnd == fg_h:
+                        return h
                 return hits[0]
+            return None
         if title_query:
+            import re as _re  # noqa: PLC0415
+
             q = title_query.strip().lower()
             for w in wins:
                 if q in w.title.lower() or q in w.process_name.lower():
                     return w
+            q_clean = _re.sub(
+                r"^(?:the|my|a|an|any|all|open|opened|active|current|running)\s+",
+                "",
+                q,
+            ).strip()
+            q_clean = _re.sub(r"\s+(?:web\s+browser|browser|window|windows|application|app|program)$", "", q_clean).strip()
+            if q_clean and q_clean != q:
+                for w in wins:
+                    p_stem = w.process_name.lower().removesuffix(".exe")
+                    if q_clean in w.title.lower() or q_clean == p_stem or q_clean in w.process_name.lower():
+                        return w
+            return None
         if prefer_previous:
             with self._lock:
                 for prev in reversed(self._history):
@@ -617,14 +630,37 @@ class WindowController:
         app_entry: Optional[ApplicationEntry] = None,
         hwnd: Optional[int] = None,
         title_query: str = "",
+        close_all: bool = False,
         timeout_s: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> WindowActionResult:
         """Politely request window close via UIA/WM_CLOSE without terminating processes or bypassing save prompts."""
         t0 = time.perf_counter()
+        if close_all and app_entry is not None:
+            targets = [w for w in self.find_windows_for_app(app_entry) if not w.is_hung]
+            if not targets:
+                return WindowActionResult(False, "CLOSE_WINDOW", f"No active {app_entry.display_name} window was found to close.")
+            closed_cnt = 0
+            pending_dlg = False
+            last_w = targets[0]
+            for tw in targets:
+                last_w = tw
+                one = self.close_window(hwnd=tw.hwnd, timeout_s=timeout_s, cancel_event=cancel_event)
+                if one.ok and not one.has_confirmation_dialog:
+                    closed_cnt += 1
+                elif one.has_confirmation_dialog:
+                    pending_dlg = True
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            msg = f"Closed {closed_cnt} {app_entry.display_name} window(s)."
+            if pending_dlg:
+                msg += " If another window asks to save changes, please respond directly in that dialog."
+            return WindowActionResult(True, "CLOSE_WINDOW", msg, hwnd=last_w.hwnd, pid=last_w.pid, title=last_w.title, has_confirmation_dialog=pending_dlg, latency_ms=lat)
+
         win = self.resolve_target_window(app_entry=app_entry, hwnd=hwnd, title_query=title_query)
         if win is None:
-            return WindowActionResult(False, "CLOSE_WINDOW", "No active window was found to close.")
+            label = app_entry.display_name if app_entry is not None else (title_query or "")
+            msg = f"No open {label} window was found to close." if label else "No active window was found to close."
+            return WindowActionResult(False, "CLOSE_WINDOW", msg)
         if win.is_hung or not _check_hwnd_responsive(win.hwnd, timeout_ms=450):
             return WindowActionResult(False, "CLOSE_WINDOW", f"{win.title} is not responding.", hwnd=win.hwnd, pid=win.pid, title=win.title, timed_out=True)
 
@@ -640,12 +676,53 @@ class WindowController:
         if to:
             return WindowActionResult(False, "CLOSE_WINDOW", f"Timed out sending close request to {win.title}.", hwnd=win.hwnd, title=win.title, timed_out=True, latency_ms=lat)
 
-        # Wait briefly to see whether the window closed cleanly or remained open for an unsaved-work dialog
-        deadline = time.monotonic() + 0.65
-        while time.monotonic() < deadline:
+        # Wait briefly to see whether the window closed cleanly
+        deadline1 = time.monotonic() + 0.45
+        while time.monotonic() < deadline1:
             if not user32.IsWindow(win.hwnd) or not user32.IsWindowVisible(win.hwnd):
                 return WindowActionResult(True, "CLOSE_WINDOW", f"Closed {win.title}.", hwnd=win.hwnd, pid=win.pid, title=win.title, backend_used=str(val), latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
-            time.sleep(0.06)
+            time.sleep(0.05)
+
+        # UIA WindowPattern.Close fallback when WM_CLOSE wasn't handled by custom frames (without bypassing modal prompts)
+        def _uia_close() -> bool:
+            try:
+                import comtypes.client  # noqa: PLC0415
+
+                pythoncom.CoInitializeEx(0)
+                try:
+                    uia = comtypes.client.CreateObject(
+                        "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                        interface=comtypes.gen.UIAutomationClient.IUIAutomation,
+                    ) if hasattr(getattr(comtypes, "gen", None), "UIAutomationClient") else None
+                except Exception:
+                    uia = None
+                if uia is None:
+                    from pywinauto import Desktop  # noqa: PLC0415
+
+                    wobj = Desktop(backend="uia").window(handle=win.hwnd)
+                    wobj.close()
+                    return True
+                el = uia.ElementFromHandle(win.hwnd)
+                if el is not None:
+                    wp = el.GetCurrentPattern(10009)  # UIA_WindowPatternId
+                    if wp is not None:
+                        wp.QueryInterface(comtypes.gen.UIAutomationClient.IUIAutomationWindowPattern).Close()
+                        return True
+            except Exception:
+                return False
+            finally:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            return False
+
+        _run_bounded(_uia_close, timeout_s=1.2, cancel_event=cancel_event)
+        deadline2 = time.monotonic() + 0.55
+        while time.monotonic() < deadline2:
+            if not user32.IsWindow(win.hwnd) or not user32.IsWindowVisible(win.hwnd):
+                return WindowActionResult(True, "CLOSE_WINDOW", f"Closed {win.title}.", hwnd=win.hwnd, pid=win.pid, title=win.title, backend_used="uia_window_close", latency_ms=round((time.perf_counter() - t0) * 1000.0, 1))
+            time.sleep(0.05)
 
         return WindowActionResult(
             True,
