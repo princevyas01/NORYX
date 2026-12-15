@@ -56,7 +56,7 @@ def test_universal_windows_app_discovery_and_routing(tmp_path: Path) -> None:
     assert r_tm is not None and r_tm.action == "OPEN_APPLICATION" and r_tm.target_id == "task_manager"
 
     r_pic = route_deterministic_command("open pictures folder", all_apps)
-    assert r_pic is not None and r_pic.action == "FIND_FILES"
+    assert r_pic is not None and r_pic.action == "OPEN_KNOWN_FOLDER" and r_pic.target_id == "pictures"
     folders = resolve_known_windows_folders()
     assert {"pictures", "music", "videos", "downloads", "documents", "desktop"}.issubset({k.lower() for k in folders.keys()})
 
