@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
 from app.audio.speech_output import split_speech_sentences
 from app.audio.vad import CapturedUtterance
@@ -100,7 +100,7 @@ def test_window_controller_excludes_noryx_windows() -> None:
 
 def test_continuous_listening_and_compact_hud_controller(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    _app = QCoreApplication.instance() or QCoreApplication([])
+    _app = QApplication.instance() or QApplication([])
 
     cfg = ConfigManager(Path(r"E:\j2.0\NORYX"))
     sm = StateMachine()
@@ -296,7 +296,11 @@ def test_live_chrome_local_scroll_uia_extract_and_math_action(tmp_path: Path, mo
             cwin = None
             for _ in range(35):
                 time.sleep(0.2)
-                wins = [w for w in act.window_controller.enumerate_windows(exclude_own=True) if w.process_name.lower() == "chrome.exe"]
+                wins = [
+                    w
+                    for w in act.window_controller.enumerate_windows(exclude_own=True)
+                    if w.process_name.lower() == "chrome.exe" and "sign in" not in w.title.lower()
+                ]
                 if wins:
                     cwin = wins[0]
                     break
