@@ -247,6 +247,7 @@ class HoloEntityItem(QQuickPaintedItem):
         self._dataset = build_reference_hologram()
         self._controller = AnimationController()
         self._active_rendering = True
+        self._destroyed = False
         self._target_fps = 28
         self._state_label = AssistantState.IDLE.value
         self._sub_label = SubActivity.NONE.value
@@ -265,6 +266,25 @@ class HoloEntityItem(QQuickPaintedItem):
         self._timer.setInterval(26)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
+        self.destroyed.connect(self._on_destroyed)
+
+    def _on_destroyed(self, *_args: object) -> None:
+        self._destroyed = True
+        self._active_rendering = False
+        self._fps_callback = None
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+
+    def stop_rendering(self) -> None:
+        self._destroyed = True
+        self._active_rendering = False
+        self._fps_callback = None
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
 
     def _precompute_corona_maps(self) -> None:
         n = self._res
@@ -334,7 +354,7 @@ class HoloEntityItem(QQuickPaintedItem):
         self._controller.set_tts_amplitude(level)
 
     def _on_tick(self) -> None:
-        if not self._active_rendering or not self.isVisible():
+        if self._destroyed or not self._active_rendering or not self.isVisible():
             return
         now = time.perf_counter()
         dt = now - self._last_tick
@@ -532,6 +552,8 @@ class HoloEntityItem(QQuickPaintedItem):
         return img
 
     def paint(self, painter: QPainter) -> None:
+        if self._destroyed:
+            return
         w = float(self.width())
         h = float(self.height())
         if w <= 4.0 or h <= 4.0:
