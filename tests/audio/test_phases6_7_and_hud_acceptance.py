@@ -314,6 +314,9 @@ def _probe_hud_and_voice_ui() -> dict[str, object]:
         rt.tray.hide()
         rt.control_window.close()
         rt.hud_window.close()
+        rt.app.processEvents()
+        rt.engine.deleteLater()
+        rt.app.processEvents()
         qInstallMessageHandler(None)
 
     results["qml_warnings"] = warnings
@@ -419,6 +422,9 @@ def _probe_controller_live_pipeline() -> dict[str, object]:
         rt.tray.hide()
         rt.control_window.close()
         rt.hud_window.close()
+        rt.app.processEvents()
+        rt.engine.deleteLater()
+        rt.app.processEvents()
 
     return results
 
