@@ -30,6 +30,10 @@ logs/
 *.dpapi
 *.wav
 
+# Local recovery checkpoints & monolithic pre-repair codebase snapshot
+.recovery/
+COMPLETE_CODEBASE.md
+
 # OS & editor clutter
 .DS_Store
 Thumbs.db
