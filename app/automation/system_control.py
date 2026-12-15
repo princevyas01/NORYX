@@ -378,93 +378,108 @@ def read_clipboard_text(max_chars: int = 2400) -> str:
 
 def _resolve_external_target_window(win_ctrl: WindowController):
     fg = win_ctrl.get_foreground_info(include_own=False)
-    if fg is not None:
+    if fg is not None and "sign in to chrome" not in fg.title.lower():
         return fg
     target = win_ctrl.resolve_target_window(prefer_previous=True)
-    if target is not None:
+    if target is not None and "sign in to chrome" not in target.title.lower():
         return target
     wins = win_ctrl.enumerate_windows(exclude_own=True, timeout_s=1.2)
     preferred = ("chrome.exe", "msedge.exe", "firefox.exe", "code.exe", "notepad.exe", "winword.exe", "acrobat.exe")
     for pname in preferred:
-        hit = next((w for w in wins if w.process_name.lower() == pname), None)
+        hit = next((w for w in wins if w.process_name.lower() == pname and "sign in to chrome" not in w.title.lower()), None)
         if hit is not None:
             return hit
     return wins[0] if wins else None
 
 
 def scroll_active_window(direction: str, win_ctrl: WindowController, *, amount: str = "normal") -> SystemActionResult:
-    """Scroll the active external Windows/browser window via UIA ScrollPattern or Win32 fallback."""
+    """Scroll the active external Windows/browser window via verified UIA ScrollPattern or real wheel/key fallback."""
     t0 = time.perf_counter()
     target = _resolve_external_target_window(win_ctrl)
     if target is None:
         return SystemActionResult(False, "SCROLL_PAGE", "There isn't an active window open to scroll.", "No target HWND")
 
     dir_low = (direction or "down").strip().lower()
-    step_pct = 42.0 if amount == "more" else 24.0
-    used_method = "win32"
+    steps = 3 if amount == "more" else 2
 
-    try:
-        from pywinauto import Desktop  # noqa: PLC0415
+    from app.automation import ui_inspector  # noqa: PLC0415
 
-        uia_win = Desktop(backend="uia").window(handle=target.hwnd)
-        docs = uia_win.descendants(control_type="Document")
-        if not docs:
-            time.sleep(0.25)
-            docs = uia_win.descendants(control_type="Document")
-        if docs:
-            sp = docs[0].iface_scroll
-            if sp is not None and bool(sp.CurrentVerticallyScrollable):
-                cur_pct = float(sp.CurrentVerticalScrollPercent or 0.0)
-                if cur_pct < 0.0:
-                    cur_pct = 0.0
-                view_sz = float(sp.CurrentVerticalViewSize or 20.0)
-                delta = max(step_pct, view_sz * (0.85 if amount == "more" else 0.55))
-                if dir_low == "up":
-                    nxt = max(0.0, cur_pct - delta)
-                elif dir_low == "top":
-                    nxt = 0.0
-                elif dir_low == "bottom":
-                    nxt = 100.0
-                else:
-                    nxt = min(100.0, cur_pct + delta)
-                sp.SetScrollPercent(-1.0, nxt)
-                used_method = "uia_scroll_pattern"
-                return SystemActionResult(
-                    True,
-                    "SCROLL_PAGE",
-                    f"Scrolled {dir_low}.",
-                    f"HWND={target.hwnd} ({target.process_name}) -> {used_method} {cur_pct:.1f}%->{nxt:.1f}%",
-                    round((time.perf_counter() - t0) * 1000.0, 1),
-                )
-    except Exception:
-        pass
+    uia_res = ui_inspector.scroll_control(target.hwnd, dir_low, amount=steps, timeout_s=4.0)
+    if uia_res.ok and uia_res.verified:
+        return SystemActionResult(
+            True,
+            "SCROLL_PAGE",
+            uia_res.message,
+            f"HWND={target.hwnd} ({target.process_name}) -> {uia_res.detail}",
+            round((time.perf_counter() - t0) * 1000.0, 1),
+        )
 
-    # Fallback: post PageDown / PageUp / Home / End to child render controls & window
+    # Fallback: focus target window and send genuine SendInput wheel or Home/End keystrokes inside client bounds
     win_ctrl.focus_window(target, backend="win32", timeout_s=1.0)
     u32 = ctypes.windll.user32
+    rc = ctypes.wintypes.RECT()
+    if u32.GetWindowRect(target.hwnd, ctypes.byref(rc)) and dir_low in {"up", "down", "page_up", "page_down"}:
+        cx = int((rc.left + rc.right) // 2)
+        cy = int((rc.top + rc.bottom) // 2)
+        prev_pt = ctypes.wintypes.POINT()
+        u32.GetCursorPos(ctypes.byref(prev_pt))
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_uint32), ("dwFlags", ctypes.c_uint32),
+                ("time", ctypes.c_uint32), ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        class _INPUT(ctypes.Structure):
+            class _U(ctypes.Union):
+                _fields_ = [("mi", _MOUSEINPUT), ("_pad", ctypes.c_ubyte * 32)]
+
+            _fields_ = [("type", ctypes.c_uint32), ("u", _U)]
+
+        wheel_delta = 360 if dir_low in {"up", "page_up"} else -360
+        wheel_steps = 3 if amount == "more" else 2
+        u32.SetCursorPos(cx, cy)
+        time.sleep(0.03)
+        sent_total = 0
+        for _ in range(wheel_steps):
+            inp = _INPUT()
+            inp.type = 0  # INPUT_MOUSE
+            inp.u.mi = _MOUSEINPUT(0, 0, ctypes.c_uint32(wheel_delta).value, 0x0800, 0, 0)  # MOUSEEVENTF_WHEEL
+            sent_total += int(u32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+            time.sleep(0.04)
+        u32.SetCursorPos(prev_pt.x, prev_pt.y)
+        if sent_total <= 0:
+            return SystemActionResult(
+                False,
+                "SCROLL_PAGE",
+                f"Could not scroll {target.title[:36]} (no UIA ScrollPattern and OS input was blocked).",
+                f"HWND={target.hwnd} ({target.process_name}) -> mouse_wheel_blocked err={ctypes.windll.kernel32.GetLastError()}",
+                round((time.perf_counter() - t0) * 1000.0, 1),
+            )
+        return SystemActionResult(
+            True,
+            "SCROLL_PAGE",
+            f"Scrolled {dir_low}.",
+            f"HWND={target.hwnd} ({target.process_name}) -> mouse_wheel_fallback delta={wheel_delta * wheel_steps}",
+            round((time.perf_counter() - t0) * 1000.0, 1),
+        )
+
     vk = 0x22  # VK_NEXT
-    if dir_low == "up":
+    if dir_low in {"up", "page_up"}:
         vk = 0x21  # VK_PRIOR
     elif dir_low == "top":
         vk = 0x24  # VK_HOME
     elif dir_low == "bottom":
         vk = 0x23  # VK_END
-
-    children: list[int] = []
-    cb = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(lambda h, _: (children.append(int(h)) is None))
-    u32.EnumChildWindows(target.hwnd, cb, 0)
-    repeats = 2 if (amount == "more" and dir_low in {"up", "down"}) else 1
-    for _ in range(repeats):
-        for ch in [target.hwnd, *children[:4]]:
-            u32.PostMessageW(ch, 0x0100, vk, 0)
-            u32.PostMessageW(ch, 0x0101, vk, 0)
-        time.sleep(0.04)
+    u32.PostMessageW(target.hwnd, 0x0100, vk, 0)
+    u32.PostMessageW(target.hwnd, 0x0101, vk, 0)
 
     return SystemActionResult(
         True,
         "SCROLL_PAGE",
         f"Scrolled {dir_low}.",
-        f"HWND={target.hwnd} ({target.process_name}) -> {used_method} vk=0x{vk:02X}",
+        f"HWND={target.hwnd} ({target.process_name}) -> win32_key_fallback vk=0x{vk:02X}",
         round((time.perf_counter() - t0) * 1000.0, 1),
     )
 
@@ -534,56 +549,19 @@ def find_in_active_window(query: str, win_ctrl: WindowController) -> SystemActio
 
 
 def extract_active_window_text(win_ctrl: WindowController, max_chars: int = 2200) -> tuple[str, str]:
-    """Read visible page or document text locally via Windows UI Automation (zero network access)."""
+    """Read visible page or document text locally via bounded Windows UI Automation (zero network access)."""
     target = _resolve_external_target_window(win_ctrl)
     if target is None:
         return "", ""
 
-    collected: list[str] = []
-    seen: set[str] = set()
-    try:
-        from pywinauto import Desktop  # noqa: PLC0415
+    from app.automation import ui_inspector  # noqa: PLC0415
 
-        uia_win = Desktop(backend="uia").window(handle=target.hwnd)
-        docs = uia_win.descendants(control_type="Document")
-        if not docs:
-            time.sleep(0.25)
-            docs = uia_win.descendants(control_type="Document")
-
-        roots = docs if docs else [uia_win]
-        total_len = 0
-        for root in roots[:2]:
-            for node in root.descendants():
-                try:
-                    ctype = str(node.element_info.control_type or "")
-                    if ctype in {"Button", "MenuItem", "TabItem", "ToolBar", "ScrollBar"}:
-                        continue
-                    txt = str(node.window_text() or "").strip()
-                    if not txt and ctype == "Edit":
-                        try:
-                            vp = node.iface_value
-                            if vp is not None:
-                                txt = str(vp.CurrentValue or "").strip()
-                        except Exception:
-                            pass
-                    if not txt or len(txt) < 3:
-                        continue
-                    norm_line = " ".join(txt.split())
-                    if norm_line in seen or norm_line.startswith(("http://", "https://")):
-                        continue
-                    seen.add(norm_line)
-                    collected.append(norm_line)
-                    total_len += len(norm_line) + 1
-                    if total_len >= max_chars or len(collected) >= 40:
-                        break
-                except Exception:
-                    continue
-            if total_len >= max_chars or len(collected) >= 40:
-                break
-    except Exception:
-        pass
-
-    joined = "\n".join(collected)[:max_chars].strip()
+    joined = ui_inspector.extract_window_document_text(target.hwnd, max_chars=max_chars, timeout_s=2.6)
+    if len(joined) < 30:
+        time.sleep(0.22)
+        retry_txt = ui_inspector.extract_window_document_text(target.hwnd, max_chars=max_chars, timeout_s=2.6)
+        if len(retry_txt) > len(joined):
+            joined = retry_txt
     if len(joined) < 30:
         clip = read_clipboard_text(max_chars=max_chars)
         if len(clip) > len(joined):
